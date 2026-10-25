@@ -86,6 +86,12 @@ plain-language momentum read — same approach as the owner's Telegram bot.
 - The checkpointer must be given a `JsonPlusSerializer(allowed_msgpack_modules=[…])`
   listing our Pydantic state models, or LangGraph warns that restoring them will be
   blocked in a future version.
+- **Logging proxy (2026-10-25):** `GOOGLE_GEMINI_BASE_URL` in .env routes Gemini calls
+  (agent AND judge) through `../llm_proxy`, which logs model/status/tokens/retries. This
+  project uses pydantic-settings, which does NOT export .env into `os.environ`, so the
+  SDK can't pick the variable up by itself — `gemini_base_url()` in `agent/llm.py`
+  passes `base_url=` explicitly, and returns None (Google directly) if the proxy's
+  `/_proxy/health` doesn't answer. Unset in CI, so tests never touch the network.
 
 ## Decisions and rules
 - **No RAG.** Markets are a real-time domain, so a fixed vector store would be stale on

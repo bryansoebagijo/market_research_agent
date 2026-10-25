@@ -5,11 +5,35 @@ Kept in one place so every node shares the same configured model, and so swappin
 providers later is a one-file change. LangGraph nodes call this to think.
 """
 
+import logging
 from functools import lru_cache
+from urllib.parse import urlparse
 
+import httpx
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 from config import settings
+
+log = logging.getLogger(__name__)
+
+
+@lru_cache(maxsize=1)
+def gemini_base_url() -> str | None:
+    """The logging proxy's address if one is configured AND running, else None (= Google directly).
+
+    Checked once per process. Falling back instead of failing means a stopped proxy
+    never breaks the agent - you just lose the log for that run.
+    """
+    proxy = settings.google_gemini_base_url
+    if not proxy:
+        return None
+    parts = urlparse(proxy)
+    try:
+        httpx.get(f"{parts.scheme}://{parts.netloc}/_proxy/health", timeout=2).raise_for_status()
+        return proxy
+    except httpx.HTTPError:
+        log.warning("GOOGLE_GEMINI_BASE_URL is set but the proxy isn't running; calling Gemini directly.")
+        return None
 
 
 @lru_cache(maxsize=1)
@@ -24,6 +48,7 @@ def get_llm(temperature: float = 0.2) -> ChatGoogleGenerativeAI:
         model=settings.gemini_model,
         google_api_key=settings.gemini_api_key,
         temperature=temperature,
+        base_url=gemini_base_url(),  # None = Google's normal address
     )
 
 

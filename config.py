@@ -16,6 +16,10 @@ class Settings(BaseSettings):
     # ---------- Reasoning LLM ----------
     gemini_api_key: str = ""
     gemini_model: str = "gemini-3.5-flash-lite"
+    # Optional: route Gemini calls through the logging proxy in ../llm_proxy,
+    # e.g. GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:8787/markets-agent/
+    # Used only if the proxy is actually running (see agent/llm.py).
+    google_gemini_base_url: str = ""
 
     # ---------- Market data keys (optional) ----------
     twelve_data_api_key: str = ""

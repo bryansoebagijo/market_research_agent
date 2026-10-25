@@ -112,11 +112,14 @@ def _judge_llm():
         raise RuntimeError(
             "No judge key set — need ANTHROPIC_API_KEY, OPENAI_API_KEY or GEMINI_API_KEY."
         )
+    from agent.llm import gemini_base_url  # same proxy-if-running rule as the agent
+
     return ChatGoogleGenerativeAI(
         model=settings.judge_model,
         google_api_key=settings.gemini_api_key,
         temperature=0.0,
         max_retries=JUDGE_MAX_RETRIES,
+        base_url=gemini_base_url(),
     ).with_structured_output(JudgeScores)
 
 
