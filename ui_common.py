@@ -902,200 +902,6 @@ def money(value, decimals: int = 2) -> str:
     return f"{sign}${n:,.{decimals}f}"
 
 
-def setup_chart(read: dict, plan: dict, levels_shown: int = 3, height: int = 460):
-    """A candlestick chart of one timeframe with the whole setup drawn on it.
-
-    Laid out the way the same thing would be drawn by hand on TradingView: the trade's
-    reward and risk as green and red bands, the order blocks as shaded zones, support and
-    resistance as horizontal lines, and the moving-average ribbon over the candles.
-
-    Two honest departures from a real exchange chart, both forced by the data rather than
-    chosen, and both stated in the caption beside it:
-
-      * Candles are built by resampling a CLOSE-ONLY series, so a bar's open is the first
-        close inside it and its wicks reach only as far as the closes did. Real wicks are
-        longer. That is the same approximation every level on this page already uses.
-      * The volume panel is a LINE, not bars, because CoinGecko reports a rolling
-        24-hour total rather than the volume traded in each bar (measured: BTC's hourly
-        readings sit at ~$33B against a ~$30B headline). Drawing that as per-bar volume
-        bars would look like TradingView's and mean something entirely different.
-    """
-    series = read.get("series") or []
-    if len(series) < 10:
-        return None
-
-    df = pd.DataFrame(series)
-    df["time"] = pd.to_datetime(df["time"])
-    if not {"open", "high", "low", "close"}.issubset(df.columns):
-        return None
-    lo, hi = float(df["low"].min()), float(df["high"].max())
-    money_axis = alt.Axis(format="$,.6~f", grid=True, gridOpacity=0.12, gridColor=TV_GRID)
-    # NOT interactive, deliberately. Altair/Vega-Lite can pan and zoom a chart by binding
-    # an interval selection to the scales, and that part works — but a bound scale sets
-    # its own starting domain and overrides every way of stating one. Tried and rejected:
-    # the scale's own `domain`, the selection's `value`, a fixed pixel width instead of
-    # width="container", binding x only, and dropping the volume panel so there is no
-    # concat. Each opened on roughly 2.6x the series, i.e. a month of blank space either
-    # side of the candles, which is worse than not panning at all. A real draggable chart
-    # here means TradingView's own lightweight-charts library, which is a new dependency.
-    x_axis = alt.X("time:T", title=None,
-                   axis=alt.Axis(grid=True, gridOpacity=0.08, gridColor=TV_GRID, format="%b %d"))
-    y_price = alt.Y("close:Q", title=None, scale=alt.Scale(zero=False, nice=False,
-                                                           domain=[lo * 0.985, hi * 1.015]),
-                    axis=money_axis)
-    layers = []
-
-    # --- the trade, as the two bands a position tool draws -----------------------
-    bands = []
-    if plan.get("available"):
-        entry, stop = plan["entry"], plan["stop"]
-        bands.append({"lo": min(entry, stop), "hi": max(entry, stop), "band": "entry → stop"})
-        if plan.get("target"):
-            bands.append({"lo": min(entry, plan["target"]), "hi": max(entry, plan["target"]),
-                          "band": "target → entry"})
-    if bands:
-        layers.append(
-            alt.Chart(pd.DataFrame(bands))
-            .mark_rect(opacity=0.18)
-            .encode(
-                y=alt.Y("lo:Q", scale=alt.Scale(zero=False)), y2="hi:Q",
-                color=alt.Color("band:N", scale=alt.Scale(domain=list(PLAN_COLOURS),
-                                                          range=list(PLAN_COLOURS.values())),
-                                legend=alt.Legend(title="Trade", orient="top", offset=4)),
-                tooltip=[alt.Tooltip("band:N", title="Band"),
-                         alt.Tooltip("lo:Q", title="From", format="$,.6~f"),
-                         alt.Tooltip("hi:Q", title="To", format="$,.6~f")],
-            )
-        )
-
-    # --- order blocks ------------------------------------------------------------
-    # ONLY the block the plan actually uses. Drawing all four stacked overlapping zones
-    # into one purple slab and gave no clue which of them produced the entry and stop.
-    # The full list is still listed in the panel under the chart.
-    # With no plan there is no chosen block, so the rest become the only context left —
-    # and then only those overlapping the visible range, since a block 100% away would
-    # stretch the y-scale until the candles collapse into a flat line.
-    if plan.get("available") and plan.get("block"):
-        blocks = [plan["block"]]
-    else:
-        blocks = [b for b in read.get("blocks", [])
-                  if b["bottom"] <= hi * 1.15 and b["top"] >= lo * 0.85]
-    block_rows = [{"bottom": b["bottom"], "top": b["top"], "status": b["status"],
-                   "zone": "sell block" if b["kind"] == "sell" else "buy block",
-                   "impulse": b["impulse_pct"]}
-                  for b in blocks]
-    # Only the kinds actually drawn: a legend offering "buy block" next to a chart with
-    # one sell zone on it invites you to hunt for a buy zone that isn't there.
-    zones_here = [z for z in ZONE_COLOURS if any(r["zone"] == z for r in block_rows)]
-    if block_rows:
-        layers.append(
-            alt.Chart(pd.DataFrame(block_rows))
-            .mark_rect(opacity=0.17, stroke="#ffffff", strokeOpacity=0.12, strokeWidth=1)
-            .encode(
-                y=alt.Y("bottom:Q", scale=alt.Scale(zero=False)), y2="top:Q",
-                color=alt.Color("zone:N", scale=alt.Scale(domain=zones_here,
-                                                          range=[ZONE_COLOURS[z] for z in zones_here]),
-                                legend=alt.Legend(title="Order blocks", orient="top", offset=4)),
-                tooltip=[alt.Tooltip("zone:N", title="Zone"),
-                         alt.Tooltip("status:N", title="Status"),
-                         alt.Tooltip("bottom:Q", title="From", format="$,.6~f"),
-                         alt.Tooltip("top:Q", title="To", format="$,.6~f"),
-                         alt.Tooltip("impulse:Q", title="Impulse %", format="+.1f")],
-            )
-        )
-
-    # --- support and resistance --------------------------------------------------
-    # ONLY the level the plan aims at: the target. The stop is the block's far edge, not
-    # a swing level, so the target is the single line the plan actually rests on. Drawing
-    # six levels made a ladder with nothing to say which rung the trade used.
-    if plan.get("available"):
-        rows = ([{"level": plan["target"],
-                  "kind": "support" if plan["direction"] == "short" else "resistance"}]
-                if plan.get("target") else [])
-    else:
-        rows = ([{"level": l["price"], "kind": "resistance"}
-                 for l in (read.get("resistance") or [])[:levels_shown]]
-                + [{"level": l["price"], "kind": "support"}
-                   for l in (read.get("support") or [])[:levels_shown]])
-    rows = [r for r in rows if lo * 0.85 <= r["level"] <= hi * 1.15]
-    kinds_here = [k for k in LEVEL_COLOURS if any(r["kind"] == k for r in rows)]
-    if rows:
-        layers.append(
-            alt.Chart(pd.DataFrame(rows))
-            .mark_rule(strokeWidth=1.3, opacity=0.85)
-            .encode(
-                y=alt.Y("level:Q", scale=alt.Scale(zero=False)),
-                color=alt.Color("kind:N", scale=alt.Scale(domain=kinds_here,
-                                                          range=[LEVEL_COLOURS[k] for k in kinds_here]),
-                                legend=alt.Legend(title="Levels", orient="top", offset=4)),
-                tooltip=[alt.Tooltip("kind:N", title=""),
-                         alt.Tooltip("level:Q", title="Price", format="$,.6~f")],
-            )
-        )
-
-    # --- the moving-average ribbon ------------------------------------------------
-    ma_rows = [{"time": b["time"], "series": label, "value": b[key]}
-               for b in series for key, label in MA_KEYS if b.get(key) is not None]
-    if ma_rows:
-        ma_df = pd.DataFrame(ma_rows)
-        ma_df["time"] = pd.to_datetime(ma_df["time"])
-        present = [label for _, label in MA_KEYS if label in set(ma_df["series"])]
-        layers.append(
-            alt.Chart(ma_df)
-            .mark_line(strokeWidth=1.3, opacity=0.9)
-            .encode(
-                x=x_axis, y=alt.Y("value:Q", scale=alt.Scale(zero=False)),
-                color=alt.Color("series:N",
-                                scale=alt.Scale(domain=present,
-                                                range=[MA_COLOURS[p] for p in present]),
-                                legend=alt.Legend(title=None, orient="top", offset=4)),
-            )
-        )
-
-    # --- the candles --------------------------------------------------------------
-    candle = alt.Chart(df).encode(
-        x=x_axis,
-        color=alt.condition("datum.close >= datum.open",
-                            alt.value(TV_UP), alt.value(TV_DOWN)),
-    )
-    layers.append(candle.mark_rule(strokeWidth=1).encode(
-        y=alt.Y("low:Q", title=None, scale=alt.Scale(zero=False), axis=money_axis),
-        y2="high:Q",
-    ))
-    layers.append(candle.mark_bar(size=4).encode(
-        y=alt.Y("open:Q", scale=alt.Scale(zero=False)), y2="close:Q",
-        tooltip=[alt.Tooltip("time:T", title="Bar", format="%b %d %H:%M"),
-                 alt.Tooltip("open:Q", title="Open", format="$,.6~f"),
-                 alt.Tooltip("high:Q", title="High", format="$,.6~f"),
-                 alt.Tooltip("low:Q", title="Low", format="$,.6~f"),
-                 alt.Tooltip("close:Q", title="Close", format="$,.6~f")],
-    ))
-
-    price = (alt.layer(*layers)
-             .properties(height=height, width="container")
-             .encode(y=y_price)
-             .resolve_scale(color="independent"))
-
-    if "volume" not in df.columns or df["volume"].isna().all():
-        return price
-
-    volume = (
-        alt.Chart(df)
-        .mark_area(opacity=0.28, color="#4c78a8", line={"color": "#4c78a8", "strokeWidth": 1})
-        .encode(
-            x=alt.X("time:T", title=None, axis=alt.Axis(labels=False, ticks=False, grid=False)),
-            y=alt.Y("volume:Q", title=None,
-                    scale=alt.Scale(zero=False),
-                    axis=alt.Axis(format="$~s", labelExpr=MONEY_AXIS_LABEL, tickCount=3,
-                                  grid=False)),
-            tooltip=[alt.Tooltip("time:T", title="Bar", format="%b %d %H:%M"),
-                     alt.Tooltip("volume:Q", title="24h volume", format="$,.4~s")],
-        )
-        .properties(height=80, width="container")
-    )
-    return alt.vconcat(price, volume, spacing=4).resolve_scale(x="shared", color="independent")
-
-
 def md_price(value) -> str:
     """A price safe to drop into Streamlit markdown next to another one.
 
@@ -1454,3 +1260,198 @@ def run_agent_analysis(question: str) -> dict:
                     status.write(f"✅ {labels[node]}")
         status.update(label="Analysis complete", state="complete")
     return agent.get_state(config).values
+
+
+# ---------------------------------------------------------------- TradingView chart
+
+def _rgba(colour: str, alpha: float) -> str:
+    """#rrggbb -> rgba(...), because lightweight-charts fills want an alpha channel."""
+    r, g, b = (int(colour[i:i + 2], 16) for i in (1, 3, 5))
+    return f"rgba({r},{g},{b},{alpha})"
+
+
+def _tv_seconds(value) -> int:
+    """UTC seconds. lightweight-charts takes a date string OR a timestamp, and an
+    intraday series needs the timestamp — given "2026-12-17" it collapses the six 4H
+    bars of a day onto one point and silently drops five of them."""
+    ts = pd.Timestamp(value)
+    ts = ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+    return int(ts.timestamp())
+
+
+def _tv_price_format(price: float) -> dict:
+    """Decimals that suit the instrument.
+
+    The axis formats itself from the series on it, and the default is two decimals for
+    everything — so BTC's scale reads "70000.00" while a sub-cent coin's collapses to
+    "0.00". There is no way to pass a formatter function from Python (localization
+    wants JS), so the precision is set per series instead, from the coin's own price.
+    """
+    for threshold, precision in ((1000, 0), (1, 2), (0.01, 4), (0.0001, 6)):
+        if price >= threshold:
+            break
+    else:
+        precision = 8
+    return {"type": "price", "precision": precision, "minMove": 10 ** -precision}
+
+
+def _tv_band(times, bottom: float, top: float, fill: str, alpha: float = 0.16,
+             price_format: dict | None = None):
+    """A filled horizontal band.
+
+    lightweight-charts has no rectangle. A BASELINE series fills the space between its
+    own values and a base price, so a flat line at the band's top with the base set to
+    its bottom paints exactly the band and nothing else. The bottom half is made fully
+    transparent so only the span between the two prices is shaded.
+    """
+    return {
+        "type": "Baseline",
+        "data": [{"time": t, "value": top} for t in times],
+        "options": {
+            "baseValue": {"type": "price", "price": bottom},
+            "topFillColor1": _rgba(fill, alpha), "topFillColor2": _rgba(fill, alpha),
+            "topLineColor": _rgba(fill, 0.55),
+            "bottomFillColor1": "rgba(0,0,0,0)", "bottomFillColor2": "rgba(0,0,0,0)",
+            "bottomLineColor": "rgba(0,0,0,0)",
+            "lineWidth": 1,
+            "priceLineVisible": False, "lastValueVisible": False,
+            "crosshairMarkerVisible": False,
+            **({"priceFormat": price_format} if price_format else {}),
+        },
+    }
+
+
+def _tv_line(times, value: float, colour: str, title: str, dashed: bool = False,
+             price_format: dict | None = None):
+    """A flat horizontal line at one price, for a level the plan uses.
+
+    The component does not expose createPriceLine, so a level is drawn as a Line series
+    holding a constant value across the series' own timestamps.
+    """
+    return {
+        "type": "Line",
+        "data": [{"time": t, "value": value} for t in times],
+        "options": {"color": colour, "lineWidth": 2, "lineStyle": 2 if dashed else 0,
+                    "title": title, "priceLineVisible": False, "lastValueVisible": True,
+                    "crosshairMarkerVisible": False,
+                    **({"priceFormat": price_format} if price_format else {})},
+    }
+
+
+def setup_tv_chart(read: dict, plan: dict, key: str, height: int = 460):
+    """The setup on a real TradingView chart: drag to pan, scroll to zoom.
+
+    This is TradingView's own lightweight-charts library rather than Altair. Altair can
+    bind an interval selection to its scales, and it pans — but a bound scale picks its
+    own opening domain and overrides the scale's `domain`, the selection's `value`, a
+    fixed pixel width and binding one axis alone, opening on ~2.6x the series every time.
+    This library calls fitContent() on load, so it simply opens on the data.
+
+    Drawn back to front, since lightweight-charts paints in the order series are added:
+    the plan's reward and risk bands, the one order block the plan uses, the one level it
+    targets, the moving-average ribbon, then the candles on top. Volume rides in a second
+    chart; passing two charts makes the component subscribe one time scale to the other,
+    so panning either moves both.
+
+    The honest limits are unchanged and still stated beside the chart: the candles are
+    resampled from closes, so wicks reach only as far as the closes did, and the volume
+    figure is CoinGecko's rolling 24-hour total rather than each bar's own.
+    """
+    import streamlit_lightweight_charts as slc
+
+    bars = read.get("series") or []
+    if len(bars) < 10:
+        return False
+    if not all(k in bars[0] for k in ("open", "high", "low", "close")):
+        return False
+
+    times = [_tv_seconds(b["time"]) for b in bars]
+    pf = _tv_price_format(float(read.get("price") or bars[-1]["close"]))
+    series = []
+
+    # --- the trade, as the two bands a position tool draws ----------------------
+    if plan.get("available"):
+        entry, stop = plan["entry"], plan["stop"]
+        if plan.get("target"):
+            series.append(_tv_band(times, min(entry, plan["target"]),
+                                   max(entry, plan["target"]),
+                                   PLAN_COLOURS["target → entry"], price_format=pf))
+        series.append(_tv_band(times, min(entry, stop), max(entry, stop),
+                               PLAN_COLOURS["entry → stop"], price_format=pf))
+
+        # --- the one order block the entry and stop come from -------------------
+        block = plan.get("block")
+        if block:
+            series.append(_tv_band(
+                times, block["bottom"], block["top"],
+                ZONE_COLOURS["sell block" if block["kind"] == "sell" else "buy block"],
+                alpha=0.20, price_format=pf))
+
+        # --- the one level it targets -------------------------------------------
+        if plan.get("target"):
+            kind = "support" if plan["direction"] == "short" else "resistance"
+            series.append(_tv_line(times, plan["target"], LEVEL_COLOURS[kind],
+                                   f"target · {kind}", dashed=True, price_format=pf))
+
+    # --- the moving-average ribbon ------------------------------------------------
+    for field, label in MA_KEYS:
+        points = [{"time": t, "value": b[field]}
+                  for t, b in zip(times, bars) if b.get(field) is not None]
+        if points:
+            series.append({
+                "type": "Line", "data": points,
+                "options": {"color": MA_COLOURS[label], "lineWidth": 1, "title": label,
+                            "priceLineVisible": False, "lastValueVisible": False,
+                            "crosshairMarkerVisible": False, "priceFormat": pf},
+            })
+
+    # --- the candles ---------------------------------------------------------------
+    series.append({
+        "type": "Candlestick",
+        "data": [{"time": t, "open": b["open"], "high": b["high"],
+                  "low": b["low"], "close": b["close"]} for t, b in zip(times, bars)],
+        "options": {"upColor": TV_UP, "downColor": TV_DOWN,
+                    "borderUpColor": TV_UP, "borderDownColor": TV_DOWN,
+                    "wickUpColor": TV_UP, "wickDownColor": TV_DOWN,
+                    "priceFormat": pf},
+    })
+
+    base_chart = {
+        "layout": {"background": {"type": "solid", "color": "rgba(0,0,0,0)"},
+                   "textColor": "#d0d4dc", "fontSize": 11},
+        "grid": {"vertLines": {"color": _rgba(TV_GRID, 0.10)},
+                 "horzLines": {"color": _rgba(TV_GRID, 0.10)}},
+        "rightPriceScale": {"borderColor": _rgba(TV_GRID, 0.35)},
+        "timeScale": {"borderColor": _rgba(TV_GRID, 0.35),
+                      "timeVisible": True, "secondsVisible": False},
+        "crosshair": {"mode": 0},
+        # Spelled out rather than `True`. Drag-to-pan is handleScroll.pressedMouseMove
+        # specifically, and the point of the whole library swap is that it pans.
+        "handleScroll": {"mouseWheel": True, "pressedMouseMove": True,
+                         "horzTouchDrag": True, "vertTouchDrag": True},
+        "handleScale": {"mouseWheel": True, "pinch": True,
+                        "axisPressedMouseMove": True, "axisDoubleClickReset": True},
+    }
+
+    charts = [{"chart": dict(base_chart, height=height), "series": series}]
+
+    volumes = [b.get("volume") for b in bars]
+    if any(v is not None for v in volumes):
+        charts.append({
+            "chart": dict(base_chart, height=110,
+                          rightPriceScale={"borderColor": _rgba(TV_GRID, 0.35)}),
+            "series": [{
+                "type": "Area",
+                "data": [{"time": t, "value": v}
+                         for t, v in zip(times, volumes) if v is not None],
+                "options": {"priceFormat": {"type": "volume"},
+                            "lineColor": "#4c78a8", "lineWidth": 1,
+                            "topColor": _rgba("#4c78a8", 0.35),
+                            "bottomColor": _rgba("#4c78a8", 0.02),
+                            "priceLineVisible": False, "lastValueVisible": False,
+                            "title": "24h volume"},
+            }],
+        })
+
+    slc.renderLightweightCharts(charts, key=key)
+    return True

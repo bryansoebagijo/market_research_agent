@@ -134,6 +134,26 @@ Stochastic and MACD. Deterministic — no LLM anywhere on this page.
 - **Validated against a real hand-drawn chart**: on the owner's ARB/USDT 4H setup the code
   independently found the same blue resistance line (0.1163 vs 0.1160 drawn) and the same
   take-profit support (0.0947 vs 0.0946 drawn).
+- **Entry is the near edge, EXCEPT when price is already in the zone** — then it is the
+  market price. "The side price reaches first on its way in" describes an arrival, and
+  once price is inside, the near edge is on the far side of spot: for a short it read
+  "sell lower than you can right now". It also measured risk from a fill that had not
+  happened, showing 0.37 reward:risk where the same stop and target give 1.97 at market.
+  Three tests pin this, including the bare property — a short never enters below spot,
+  a long never above it.
+- **The chart is TradingView's own lightweight-charts**, not Altair
+  (`setup_tv_chart` in `ui_common.py`; `streamlit-lightweight-charts`, the one dependency
+  added for it). Altair pans by binding an interval selection to its scales, but a bound
+  scale picks its own opening domain and ignores the scale's `domain`, the selection's
+  `value`, a fixed pixel width and binding one axis alone — it opened on ~2.6x the series
+  every time. Don't retry those. The library has no rectangle primitive either, so each
+  zone is a **Baseline series** flat at the zone's top with its base at the bottom, and a
+  level is a **Line series holding a constant** (the wrapper does not expose
+  createPriceLine). Passing two charts makes the component sync their time scales, which
+  is how the volume panel follows the price panel.
+- **Only the plan's own block and target level are drawn.** Every other zone and level is
+  context and belongs in the panel below; drawing them all merged into one unreadable
+  slab.
 - **NOT backtested.** The reward:risk shown is arithmetic off two levels, not an expected
   return. Same posture as everything else here.
 
@@ -160,7 +180,8 @@ Stochastic and MACD. Deterministic — no LLM anywhere on this page.
   is a *green baseline*, not proof of quality. Its value is regression detection.
 - Ask before adding dependencies beyond: langgraph, langchain-core,
   langchain-google-genai, httpx, feedparser, ddgs, pydantic(-settings), python-dotenv,
-  streamlit (added for the UI).
+  streamlit (added for the UI), streamlit-lightweight-charts (owner approved 2026-12-17,
+  for the draggable Setups chart — see "The Setups page" for why Altair could not do it).
 - Update this file whenever a decision changes; it is the project's single source of truth.
 
 ## Measured baseline

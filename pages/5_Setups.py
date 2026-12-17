@@ -22,7 +22,7 @@ from ui_common import (
     pct,
     md_price,
     price_level,
-    setup_chart,
+    setup_tv_chart,
 )
 
 st.set_page_config(page_title="Setups · Markets Dashboard", page_icon="🎯", layout="wide")
@@ -216,14 +216,13 @@ else:
 
 four = data["four_hour"]
 
-chart = setup_chart(four, plan)
-if chart is not None:
-    st.altair_chart(chart, width="stretch")
+if setup_tv_chart(four, plan, key=f"setup-chart-{data['symbol']}"):
     st.caption(
         "4H candles with **only this trade** drawn on them: its reward and risk as the "
         "green and red bands, the one order block the entry and stop come from, the one "
         "level it targets, and the EMA 13 / 21 / 100 + SMA 50 ribbon. Every other block "
         "and level is context, not this setup, and lives in the panel below instead. "
+        "**Drag to pan, scroll to zoom** — the two panels move together. "
         "Two honest departures from an exchange chart. Candles are resampled from a "
         "**close-only** series — a bar's open is the first close inside it and its wicks "
         "reach only as far as the closes did, so real wicks are longer and every level "

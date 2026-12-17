@@ -10,6 +10,10 @@ ddgs>=6.0.0                  # keyless web search (DuckDuckGo)
 
 # --- UI ---
 streamlit>=1.35.0             # local web UI (streamlit run streamlit_app.py)
+streamlit-lightweight-charts>=0.7.20  # TradingView's own chart library, for the
+                              # draggable 4H chart on the Setups page. Altair draws
+                              # the rest of the dashboard; it cannot pan without
+                              # opening on the wrong zoom (see setup_tv_chart).
 
 # --- Config / utils ---
 python-dotenv>=1.0.0
