@@ -605,7 +605,16 @@ def build_plan(direction: str, block: dict | None, read: dict) -> dict:
     # fill halfway through the zone, which both flatters the risk and is not where the
     # first touch happens: on BTC it turned a 4.5:1 setup into a 7.9:1 one purely by
     # measuring the stop from a price that had not been reached yet.
-    entry = entry_low if short else entry_high
+    #
+    # UNLESS price is already in the zone, where "the side price reaches first on its way
+    # in" describes an arrival that has already happened. Taking the near edge then names
+    # a price on the far side of spot — for a short, BELOW it — so the plan reads as
+    # "sell lower than you can right now", which is the chasing the zone exists to avoid.
+    # It also measures risk from a fill that has not happened, inflating the stop
+    # distance: live BTC showed 0.37 reward:risk against the 1.97 the same stop and
+    # target give at market. In the zone, the entry is the price in front of you.
+    in_zone = entry_low <= price <= entry_high
+    entry = price if in_zone else (entry_low if short else entry_high)
 
     # The target is the next structural level in the trade's direction — a place the chart
     # has already reacted to, not a multiple of the stop.
@@ -629,7 +638,9 @@ def build_plan(direction: str, block: dict | None, read: dict) -> dict:
         "rr": (reward / risk) if (reward and risk) else None,
         "block": block,
         "status": block["status"],
-        "price_in_zone": entry_low <= price <= entry_high,
+        "price_in_zone": in_zone,
+        # "market" when price is already in the zone, else the edge it will reach first.
+        "entry_basis": "market" if in_zone else "near edge",
         "no_target_reason": (None if target else
                              "no prior swing level beyond the entry on this timeframe, so "
                              "there is no structural target — the chart doesn't offer one"),

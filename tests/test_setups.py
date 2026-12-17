@@ -246,6 +246,16 @@ def test_pick_block_prefers_an_active_zone_over_an_older_fresh_one():
 
 # --- the plan ------------------------------------------------------------------------
 
+def pytest_approx(value, tol=1e-9):
+    """Local stand-in: this file must run without pytest installed."""
+    class _Approx:
+        def __eq__(self, other):
+            return abs(other - value) <= tol * max(1.0, abs(value))
+        def __repr__(self):
+            return f"approx({value})"
+    return _Approx()
+
+
 def plan_read(support=(), resistance=()):
     return {
         "price": 100.0,
@@ -282,6 +292,74 @@ def test_entry_is_the_near_edge_so_the_reward_risk_is_not_flattered():
     buy = {"kind": "buy", "bottom": 92.0, "top": 96.0, "mid": 94.0,
            "status": "fresh", "index": 50, "distance_pct": -4.0}
     assert setups.build_plan("long", buy, plan_read(resistance=(105.0,)))["entry"] == 96.0
+
+
+def test_price_inside_the_zone_enters_at_market_not_at_an_edge_already_passed():
+    """The near-edge rule describes an arrival. Once price is in the zone it has arrived.
+
+    Live BTC caught this: price $44,976 inside a $43,685-$45,848 sell block, and the plan
+    named $43,685 as the short entry — BELOW spot, so it read as "sell lower than you can
+    right now", which is the chasing the zone exists to prevent. It also measured risk
+    from a fill that had not happened, reporting 0.37 reward:risk where the same stop and
+    target give 1.97 at market.
+    """
+    read = plan_read(support=(95.0,))                    # price is 100.0
+    block = {"kind": "sell", "bottom": 97.0, "top": 104.0, "mid": 100.5,
+             "status": "active", "index": 50, "distance_pct": -3.0}
+    plan = setups.build_plan("short", block, read)
+
+    assert plan["price_in_zone"] is True
+    assert plan["entry_basis"] == "market"
+    assert plan["entry"] == 100.0                        # spot, not the 97.0 bottom
+    assert plan["entry_low"] == 97.0 and plan["entry_high"] == 104.0   # zone still shown
+    # and the arithmetic follows the entry you can actually get: risk is measured from
+    # spot to the stop, not from an edge three points the wrong side of it
+    assert plan["risk_pct"] == pytest_approx((plan["stop"] - 100.0) / 100.0 * 100)
+    assert plan["rr"] > 1.0
+
+    long_block = {"kind": "buy", "bottom": 96.0, "top": 103.0, "mid": 99.5,
+                  "status": "active", "index": 50, "distance_pct": -3.0}
+    long_plan = setups.build_plan("long", long_block, plan_read(resistance=(110.0,)))
+    assert long_plan["entry"] == 100.0                   # not the 103.0 top, above spot
+
+
+def test_an_entry_outside_the_zone_still_uses_the_near_edge():
+    """The market-entry rule must not leak into the normal case it was carved out of."""
+    read = plan_read(support=(95.0,))                    # price is 100.0
+    block = {"kind": "sell", "bottom": 104.0, "top": 108.0, "mid": 106.0,
+             "status": "fresh", "index": 50, "distance_pct": 4.0}
+    plan = setups.build_plan("short", block, read)
+    assert plan["price_in_zone"] is False
+    assert plan["entry_basis"] == "near edge"
+    assert plan["entry"] == 104.0
+
+
+def test_a_short_entry_is_never_below_spot_and_a_long_entry_never_above_it():
+    """The property the live bug violated, stated directly rather than by example.
+
+    Only over zones order_blocks can actually hand to build_plan. A sell block that has
+    fallen entirely below price, or a buy block that has risen entirely above it, is
+    `broken` by more than OB_INVALIDATION_BUFFER_PCT and filtered out before a plan is
+    ever built — so a sell zone always reaches up to price and a buy zone down to it.
+    """
+    read = plan_read(support=(80.0,), resistance=(120.0,))        # price is 100.0
+    buffer = setups.OB_INVALIDATION_BUFFER_PCT / 100
+    sell_zones = [(97.0, 104.0), (99.5, 100.5), (104.0, 108.0), (100.0, 110.0)]
+    buy_zones = [(96.0, 103.0), (99.5, 100.5), (92.0, 96.0), (90.0, 100.0)]
+
+    for bottom, top in sell_zones:
+        assert not 100.0 > top * (1 + buffer)                     # reachable, not broken
+        plan = setups.build_plan("short", {"kind": "sell", "bottom": bottom, "top": top,
+                                           "mid": (bottom + top) / 2, "status": "fresh",
+                                           "index": 50, "distance_pct": 0.0}, read)
+        assert plan["entry"] >= read["price"], (bottom, top, plan["entry"])
+
+    for bottom, top in buy_zones:
+        assert not 100.0 < bottom * (1 - buffer)                  # reachable, not broken
+        plan = setups.build_plan("long", {"kind": "buy", "bottom": bottom, "top": top,
+                                          "mid": (bottom + top) / 2, "status": "fresh",
+                                          "index": 50, "distance_pct": 0.0}, read)
+        assert plan["entry"] <= read["price"], (bottom, top, plan["entry"])
 
 
 def test_no_structural_level_means_no_target_rather_than_an_invented_one():

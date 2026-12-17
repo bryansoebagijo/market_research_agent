@@ -20,6 +20,7 @@ from ui_common import (
     cached_setup,
     money,
     pct,
+    md_price,
     price_level,
     setup_chart,
 )
@@ -165,10 +166,15 @@ else:
     note = STATUS_NOTES.get(plan["status"], plan["status"])
     away = plan["block"]["distance_pct"]
     cols = st.columns(4)
-    cols[0].metric("Entry zone", price_level(plan["entry_low"]))
-    cols[0].caption(f"to {price_level(plan['entry_high'])} — {note}")
+    at_market = plan["entry_basis"] == "market"
+    cols[0].metric("Entry" if at_market else "Entry zone", price_level(plan["entry"]))
+    cols[0].caption(
+        f"at market — price is inside the {md_price(plan['entry_low'])}–"
+        f"{md_price(plan['entry_high'])} zone"
+        if at_market else f"to {price_level(plan['entry_high'])} — {note}")
     cols[1].metric("Stop", price_level(plan["stop"]))
-    cols[1].caption(f"{plan['risk_pct']:.1f}% from the near edge")
+    cols[1].caption(f"{plan['risk_pct']:.1f}% from "
+                    + ("the entry" if at_market else "the near edge"))
     if plan["target"]:
         cols[2].metric("Target", price_level(plan["target"]))
         cols[2].caption(f"{plan['reward_pct']:.1f}% — next structural level")
@@ -186,11 +192,15 @@ else:
         cols[2].caption(plan["no_target_reason"])
 
     st.caption(
+        "Price is already in the zone, so the entry is **the market price** — the one you "
+        "can actually get. Taking the zone's far edge instead would name a price on the "
+        "other side of spot and measure the risk from a fill that hasn't happened."
+        if at_market else
         f"Entry is the **near edge** — the side price reaches first on its way in — so "
         f"the reward:risk is the conservative reading rather than one measured from a "
         f"fill in the middle of the zone that may never happen. "
         + (f"The zone sits {abs(away):.1f}% away, so price has to move there first."
-           if abs(away) > 0.5 and not plan["price_in_zone"] else "")
+           if abs(away) > 0.5 else "")
     )
 
     if plan["price_in_zone"]:

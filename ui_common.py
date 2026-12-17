@@ -1096,6 +1096,18 @@ def setup_chart(read: dict, plan: dict, levels_shown: int = 3, height: int = 460
     return alt.vconcat(price, volume, spacing=4).resolve_scale(x="shared", color="independent")
 
 
+def md_price(value) -> str:
+    """A price safe to drop into Streamlit markdown next to another one.
+
+    Streamlit renders a matched pair of dollar signs as LaTeX, which on a page full of
+    prices is easy to trip: "$43,685–$45,848" came out as italic maths with the digits
+    rearranged. One price in a block is fine — it takes a pair to open a math span — so
+    `price_level` stays unescaped for st.metric, where a backslash would be shown
+    literally. Use this one inside caption/markdown/info/success text.
+    """
+    return price_level(value).replace("$", "\\$")
+
+
 def price_level(value) -> str:
     """A price with enough decimals to tell two nearby levels apart.
 
