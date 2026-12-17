@@ -102,6 +102,11 @@ FIVE_MIN_PER_15M = 3
 # Risk multiples drawn beside the structural target, for scaling out.
 R_LADDER = (1, 2, 3)
 
+# The least a setup must pay to be worth taking, as reward over risk. The owner's own
+# rule. It does NOT bend any number on the chart: it decides which of the levels already
+# there is taken as the target, and when to say the chart doesn't offer a trade that pays.
+MIN_REWARD_RISK = 2.0
+
 BINANCE_4H_BARS = 400
 BINANCE_1H_BARS = 500
 BINANCE_15M_BARS = 300
@@ -592,8 +597,14 @@ def pick_block(blocks: list[dict], direction: str) -> dict | None:
     return usable[0]
 
 
-def build_plan(direction: str, block: dict | None, read: dict) -> dict:
+def build_plan(direction: str, block: dict | None, read: dict,
+               min_rr: float = MIN_REWARD_RISK) -> dict:
     """Entry, stop and target as LEVELS — the zone, its far edge, and the next level along.
+
+    The target is the first structural level that pays `min_rr`, walking outward — not the
+    nearest one, which on live data almost always paid under 1:1. Every candidate is a real
+    swing level; choosing a further one moves no number and invents nothing. When no level
+    pays it, that is reported (`meets_min`) rather than papered over.
 
     Also returns an `r_levels` ladder at 1R/2R/3R off the stop distance, for scaling out.
     Those are arithmetic rather than structure, and the structural target stays the one
@@ -630,13 +641,34 @@ def build_plan(direction: str, block: dict | None, read: dict) -> dict:
     in_zone = entry_low <= price <= entry_high
     entry = price if in_zone else (entry_low if short else entry_high)
 
-    # The target is the next structural level in the trade's direction — a place the chart
-    # has already reacted to, not a multiple of the stop.
+    # The target is a structural level in the trade's direction — a place the chart has
+    # already reacted to, never a multiple of the stop.
+    #
+    # WHICH level is the question. Taking the nearest one made almost every setup pay less
+    # than 1:1 (live: BTC 0.84, SOL 0.54), and the reason is not that the chart is stingy
+    # — it is that the nearest level is simply the first place price is likely to pause,
+    # not the only place it can go. The levels beyond it are equally real: BTC's fourth
+    # support paid 2.34 on the same entry and the same stop.
+    #
+    # So this walks OUTWARD to the first level that pays `min_rr`. Nothing is invented and
+    # no number is bent — the candidates are exactly the swing levels the chart produced,
+    # and the stop does not move. The nearest level is still reported, because it is where
+    # the trade will meet its first resistance on the way and a sensible place to scale.
     levels = read["support"] if short else read["resistance"]
     candidates = [l for l in levels if (l["price"] < entry if short else l["price"] > entry)]
-    target = candidates[0] if candidates else None
-
     risk = abs(stop - entry)
+
+    first_level = candidates[0] if candidates else None
+    target = None
+    if risk and candidates:
+        target = next((l for l in candidates
+                       if abs(entry - l["price"]) / risk >= min_rr), None)
+    # No level out there pays the minimum. Report the best the chart DOES offer and say
+    # so, rather than reaching for a price nothing has traded at to make the ratio work.
+    meets_min = target is not None
+    if target is None and candidates:
+        target = candidates[-1]
+
     reward = abs(entry - target["price"]) if target else None
 
     # Scaling-out markers at whole multiples of the risk. These are arithmetic, not
@@ -646,6 +678,15 @@ def build_plan(direction: str, block: dict | None, read: dict) -> dict:
     # setup read a tidy 1:3 and quietly bury the finding that this one only offers 0.6.
     r_levels = [{"n": n, "price": entry - n * risk if short else entry + n * risk}
                 for n in R_LADDER] if risk else []
+
+    # NOT offered: a limit entry at the zone's far edge, as a way to improve a poor ratio.
+    # It was built and measured first, and it is fake. The stop is the far edge plus
+    # OB_INVALIDATION_BUFFER_PCT, so entering AT that edge makes the risk exactly the
+    # buffer — 0.50% every time, on every coin, by construction. It reported 17:1 on BTC
+    # and 48:1 on ETH, numbers that describe a constant rather than a chart, and each one
+    # sat inside the timeframe's own median bar move (0.51%, 0.62%). A stop inside the
+    # noise is not a tight stop. Don't reintroduce this without a stop rule that comes
+    # from the chart, and note that inventing one is what this module exists to avoid.
 
     return {
         "available": True,
@@ -660,6 +701,11 @@ def build_plan(direction: str, block: dict | None, read: dict) -> dict:
         "reward_pct": (reward / entry * 100) if (reward and entry) else None,
         "rr": (reward / risk) if (reward and risk) else None,
         "r_levels": r_levels,
+        "min_rr": min_rr,
+        "meets_min": meets_min,
+        "first_level": first_level["price"] if first_level else None,
+        "first_level_rr": (abs(entry - first_level["price"]) / risk
+                           if (first_level and risk) else None),
         "block": block,
         "status": block["status"],
         "price_in_zone": in_zone,
@@ -668,6 +714,10 @@ def build_plan(direction: str, block: dict | None, read: dict) -> dict:
         "no_target_reason": (None if target else
                              "no prior swing level beyond the entry on this timeframe, so "
                              "there is no structural target — the chart doesn't offer one"),
+        "below_min_reason": (None if (meets_min or not target) else
+                             f"no level on this chart pays {min_rr:g}:1 from this entry — "
+                             f"the furthest one offers "
+                             f"{(reward / risk):.2f}:1" if (reward and risk) else None),
     }
 
 

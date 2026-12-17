@@ -1508,6 +1508,14 @@ def setup_tv_chart(read: dict, plan: dict, key: str, height: int = 460):
         # --- the levels it trades against, each with its chip on the price axis --
         if plan.get("target"):
             kind = "support" if plan["direction"] == "short" else "resistance"
+            # The level price meets FIRST, when the target is one further out. Dimmer and
+            # dashed, because it is where to expect a pause and perhaps take something
+            # off — not where the trade is aiming.
+            first = plan.get("first_level")
+            if first and first != plan["target"]:
+                series.append(_tv_line(span, first, _rgba(LEVEL_COLOURS[kind], 0.5),
+                                       "first reaction", dashed=True, price_format=pf,
+                                       tag=True))
             series.append(_tv_line(span, plan["target"], LEVEL_COLOURS[kind],
                                    f"target · {kind}", price_format=pf, width=2, tag=True))
         # Scaling markers at whole multiples of the risk. Thinner and dashed, because

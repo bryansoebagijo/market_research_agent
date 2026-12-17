@@ -147,9 +147,18 @@ Two decisions carry this page. The first is that it ranks by **open interest rat
 volume** — a volume ranking is topped by stablecoins (USDT alone trades more than
 Bitcoin), and *"should I long or short a dollar peg?"* is not a question. The second is
 that every number in the plan is a **place on the chart**: entry is an order block, the
-stop is just past its far edge, the target is the next structural level. Nothing is an ATR
+stop is just past its far edge, the target is a prior swing level. Nothing is an ATR
 multiple or a fixed reward:risk, so there is almost nothing left to quietly tune. When
 there is no level to aim at, it says so rather than inventing a target.
+
+That second decision got tested when the setups kept paying under 1:1. The tempting fix is
+to put the target at 2R and be done — which is how a card ends up always reading a tidy
+1:3. The honest one turned out to be that the *nearest* level was the wrong choice: it is
+where price is likely to pause, not the only place it can go, and on the same entry and
+stop BTC's fourth support paid 2.34 where its first paid 0.84. So the target walks outward
+to the first level meeting a minimum you set, every candidate being a level the chart
+already drew — and when none of them pays it, the page says **skip** instead of reaching
+for a price nothing has traded at.
 
 The swing threshold is derived too — each coin's own median bar-to-bar move times three,
 which returns **4.85% on SOL's daily where a human had hand-picked 5.0%**. That is a

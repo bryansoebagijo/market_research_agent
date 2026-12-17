@@ -208,6 +208,20 @@ if data["timing"] == "stretched":
 # ---------------------------------------------------------------- the plan
 
 st.markdown("### The plan")
+
+# The minimum is a rule about which setups are worth taking, so it belongs to the trader
+# and not to the module. Changing it rebuilds the plan from the ALREADY CACHED read —
+# picking a different one of the levels the chart gave — so it costs no API call and
+# answers instantly. It cannot move a price: the levels and the stop are fixed by then.
+min_rr = st.slider(
+    "Minimum reward : risk", min_value=1.0, max_value=4.0, step=0.25,
+    value=float(setups.MIN_REWARD_RISK), key="setup-min-rr",
+    help="The target is the nearest level that pays at least this. Nothing is invented — "
+         "if no level on the chart pays it, the page says so.",
+)
+if plan.get("available") and plan.get("min_rr") != min_rr:
+    plan = setups.build_plan(direction, plan["block"], data["four_hour"], min_rr=min_rr)
+
 if not plan.get("available"):
     st.info(plan.get("reason", "No plan."))
 else:
@@ -225,15 +239,23 @@ else:
                     + ("the entry" if at_market else "the near edge"))
     if plan["target"]:
         cols[2].metric("Target", price_level(plan["target"]))
-        cols[2].caption(f"{plan['reward_pct']:.1f}% — next structural level")
+        cols[2].caption(f"{plan['reward_pct']:.1f}% — a structural level")
         cols[3].metric("Reward : risk", f"{plan['rr']:.2f}")
-        cols[3].caption("arithmetic off those levels")
-        if plan["rr"] < 1:
+        cols[3].caption(f"against a {plan['min_rr']:g}:1 minimum")
+        if not plan["meets_min"]:
             st.warning(
-                f"Reward:risk is **{plan['rr']:.2f}** — below 1, so this setup risks more "
-                "than the next structural level offers. The direction may still be right; "
-                "the levels just don't pay for it here. A target further out would need a "
-                "level the chart doesn't currently have."
+                f"**Skip this one.** {plan['below_min_reason']}. The direction may still "
+                "be right — the chart just has nowhere to take it that pays your "
+                "minimum, and the fix is not a further target but a different setup. "
+                "Lower the minimum above if you want to see it anyway."
+            )
+        elif plan.get("first_level") and plan["first_level"] != plan["target"]:
+            st.caption(
+                f"Price will likely meet {md_price(plan['first_level'])} first "
+                f"({plan['first_level_rr']:.2f}R) — a prior swing level, and a sensible "
+                "place to take something off. The target is the next one out that pays "
+                f"{plan['min_rr']:g}:1; both are levels the chart already had, and "
+                "choosing the further one moved no price and no stop."
             )
     else:
         cols[2].metric("Target", "—")
@@ -315,8 +337,9 @@ if setup_tv_chart(four, plan, key=f"setup-chart-{data['symbol']}"):
     st.caption(
         "4H candles with **only this trade** drawn on them: its reward and risk as the "
         "green and red bands, the one order block the entry and stop come from, the "
-        "level it targets, the 1R/2R/3R scaling markers dashed, and the EMA 13 / 21 / "
-        "100 + SMA 50 ribbon. Entry, stop and target carry their price on the axis. "
+        "level it targets, the nearer level price will meet on the way (dimmed), the "
+        "1R/2R/3R scaling markers dashed, and the EMA 13 / 21 / 100 + SMA 50 ribbon. "
+        "Entry, stop and target carry their price on the axis. "
         "Every other block and level is context, not this setup, and lives in the panel "
         "below instead. **Drag to pan, scroll to zoom** — the panels move together."
     )

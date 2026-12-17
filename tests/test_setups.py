@@ -264,14 +264,61 @@ def plan_read(support=(), resistance=()):
     }
 
 
-def test_the_target_is_the_next_structural_level_below_for_a_short():
+def test_the_target_walks_out_to_the_first_level_that_pays_the_minimum():
+    """Not the nearest level — that one paid under 1:1 on nearly every live setup.
+
+    Both prices here are real swing levels. Choosing the further one moves no price and
+    no stop; it only decides which of the chart's own levels the trade aims at. 95 pays
+    1.98:1 from this entry, just under the 2:1 minimum, so the target is 88.
+    """
     block = {"kind": "sell", "bottom": 104.0, "top": 108.0, "mid": 106.0,
              "status": "fresh", "index": 50, "distance_pct": 4.0}
     plan = setups.build_plan("short", block, plan_read(support=(95.0, 88.0)))
-    assert plan["target"] == 95.0                   # the NEAREST one below, not the far one
+    assert plan["target"] == 88.0
+    assert plan["meets_min"] is True
+    assert plan["rr"] >= 2.0
+    assert plan["first_level"] == 95.0              # still reported, as the first pause
+    assert plan["first_level_rr"] < 2.0
     assert plan["stop"] > block["top"]              # beyond the far edge
     assert plan["entry_low"] == 104.0 and plan["entry_high"] == 108.0
-    assert plan["rr"] > 0
+
+
+def test_the_target_is_always_one_of_the_chart_s_own_levels():
+    """The guardrail on the whole feature: a minimum must never conjure a price.
+
+    Raising the bar may only pick a level further along the list, or run out. It may not
+    invent a price that pays, which is precisely how an R-multiple target works and why
+    this module does not use one.
+    """
+    levels = (95.0, 88.0, 70.0)
+    block = {"kind": "sell", "bottom": 104.0, "top": 108.0, "mid": 106.0,
+             "status": "fresh", "index": 50, "distance_pct": 4.0}
+    for minimum in (1.0, 2.0, 3.0, 4.0, 8.0):
+        plan = setups.build_plan("short", block, plan_read(support=levels),
+                                 min_rr=minimum)
+        assert plan["target"] in levels
+
+
+def test_a_chart_with_no_level_that_pays_says_so_instead_of_reaching_further():
+    """8:1 is beyond anything here, so the plan reports the best available and fails it."""
+    block = {"kind": "sell", "bottom": 104.0, "top": 108.0, "mid": 106.0,
+             "status": "fresh", "index": 50, "distance_pct": 4.0}
+    plan = setups.build_plan("short", block, plan_read(support=(95.0,)), min_rr=8.0)
+    assert plan["meets_min"] is False
+    assert plan["target"] == 95.0                   # the best the chart offers, unchanged
+    assert plan["rr"] < 8.0
+    assert "pays 8:1" in plan["below_min_reason"]
+
+
+def test_raising_the_minimum_never_moves_the_entry_or_the_stop():
+    block = {"kind": "sell", "bottom": 104.0, "top": 108.0, "mid": 106.0,
+             "status": "fresh", "index": 50, "distance_pct": 4.0}
+    read = plan_read(support=(95.0, 88.0, 70.0))
+    base = setups.build_plan("short", block, read, min_rr=1.0)
+    for minimum in (2.0, 3.0, 4.0):
+        plan = setups.build_plan("short", block, read, min_rr=minimum)
+        assert plan["entry"] == base["entry"]
+        assert plan["stop"] == base["stop"]
 
 
 def test_entry_is_the_near_edge_so_the_reward_risk_is_not_flattered():

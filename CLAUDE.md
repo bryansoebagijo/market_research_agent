@@ -103,10 +103,36 @@ Stochastic and MACD. Deterministic — no LLM anywhere on this page.
   short USDT?" is not a question. OI is where leveraged directional money sits and
   excludes stables structurally, without a hand-kept exclusion list.
 - **The plan is built from LEVELS, never from multiples.** Entry is an order block, the
-  stop is just beyond its far edge, the target is the **next structural level** (nearest
-  swing low below for a short). No ATR multiple, no fixed R:R. This is the main defence
-  against quietly fitting parameters — the levels are places the chart actually has. When
-  there is no level to aim at, the target is reported as ABSENT, never invented.
+  stop is just beyond its far edge, the target is a structural level. No ATR multiple, no
+  fixed R:R. This is the main defence against quietly fitting parameters — the levels are
+  places the chart actually has. When there is no level to aim at, the target is reported
+  as ABSENT, never invented.
+- **The target is the first level that pays `MIN_REWARD_RISK` (2.0), walking OUTWARD —
+  not the nearest one** (changed 2026-12-17; the owner's rule is "1:2 at least"). Taking
+  the nearest level made almost every live setup pay under 1:1 — BTC 0.84, SOL 0.54 — and
+  the reason is not that the chart is stingy: the nearest level is the first place price
+  is likely to *pause*, not the only place it can go. On the same entry and the same stop,
+  BTC's fourth support paid 2.34. Every candidate is a swing level the chart already
+  produced, so choosing a further one invents nothing and moves no price. The nearest is
+  still reported as `first_level` — where to expect the first reaction and scale.
+  Four tests pin this, including the two that matter: the target is ALWAYS one of the
+  chart's own levels at any minimum, and raising the minimum never moves entry or stop.
+- **When no level pays the minimum, the page says SKIP** (`meets_min: False`) and reports
+  the best the chart does offer. It must never reach for a price nothing has traded at to
+  make the ratio work — that is an R-multiple target wearing a disguise, and it is the
+  exact thing this module exists to avoid.
+- The minimum is a **slider on the page**, because it is a rule about which setups are
+  worth taking and so belongs to the trader. It rebuilds the plan from the ALREADY CACHED
+  read, so it costs no API call and cannot move a price — by then the levels and the stop
+  are fixed.
+- **REJECTED, do not rebuild: a "limit entry at the zone's far edge" to rescue a poor
+  ratio.** It was built and measured first. The stop is the far edge plus
+  `OB_INVALIDATION_BUFFER_PCT`, so entering AT that edge makes the risk exactly the
+  buffer — 0.50%, on every coin, by construction. It reported 17:1 on BTC and 48:1 on
+  ETH: numbers describing a constant, not a chart. Every one also sat inside the
+  timeframe's own median bar move (0.51%, 0.62%), and a stop inside the noise is not a
+  tight stop. Reintroducing it needs a stop rule that comes from the chart, and inventing
+  one is what this module refuses to do.
 - **Entry is the NEAR edge of the zone** (bottom for a short, top for a long) — the side
   price reaches first. Measuring from the midpoint assumes a fill that may never happen
   and flatters the risk: on live BTC it turned a 2.51 R:R into 7.91.
