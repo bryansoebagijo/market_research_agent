@@ -690,6 +690,40 @@ def coin_price_history(symbol: str, days: int = 365) -> list[dict]:
     ]
 
 
+def coin_intraday(symbol: str, days: int = 30) -> list[dict]:
+    """Intraday price points with their timestamps, oldest first.
+
+    CoinGecko picks the granularity from the window, and the two useful settings are:
+
+        days=30  ->  721 hourly points   (resample by 4 for 4H bars, or use as 1H)
+        days=1   ->  289 five-minute points (resample by 3 for 15m bars — 24h only)
+
+    Anything from 2 to 90 days is hourly, so there is no way to get finer data over a
+    longer window on the free tier. That is why 15m is entry timing only.
+
+    The volume figure CoinGecko returns is a ROLLING 24-HOUR total at each point, not the
+    volume traded in that period, so it must never be summed across buckets.
+    """
+    coin_id = _coingecko_id(symbol)
+    if not coin_id:
+        return []
+    chart = _get(
+        f"https://api.coingecko.com/api/v3/coins/{coin_id}/market_chart",
+        {"vs_currency": "usd", "days": days},
+    )
+    if not isinstance(chart, dict):
+        return []
+    volumes = {int(ms): float(v) for ms, v in chart.get("total_volumes", []) if v}
+    return [
+        {
+            "time": datetime.fromtimestamp(ms / 1000, timezone.utc).strftime("%Y-%m-%d %H:%M"),
+            "close": float(price),
+            "volume": volumes.get(int(ms)),
+        }
+        for ms, price in chart.get("prices", []) if price
+    ]
+
+
 def current_metrics(symbol: str) -> dict:
     """Current values for every metric a thesis trigger can reference.
 

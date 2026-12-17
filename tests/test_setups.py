@@ -1,0 +1,386 @@
+"""
+Regression tests for the top-down setup reader in agent/setups.py.
+
+The rules worth pinning are the ones that were got WRONG first time, or that quietly
+produce bad trades when they drift:
+
+  * Oscillators must never choose a side. The first version let an oversold RSI vote for
+    a long, which scored a chart in a clear downtrend as +6 LONG — reading the downtrend
+    itself as a buy signal. This is the single most important rule in the module.
+  * The entry timeframe must never vote on direction either. An hour of price action
+    arguing with the daily trend is how a plan gets talked out of itself.
+  * MACD needs a dead band. On live ARB data the 1H histogram was 0.03% of price —
+    indistinguishable from noise — and was casting a directional vote.
+  * Volumes must never be summed across resampled buckets: CoinGecko's figure is a
+    ROLLING 24-HOUR total, so adding four hourly readings reports four times the volume.
+  * The target must be a real structural level or absent. Inventing one (a multiple of
+    the stop, say) is exactly what this module exists to avoid.
+  * The swing threshold must scale with the instrument and stay inside its clamps.
+
+No network: every test builds its own price path.
+
+Runs under pytest, or directly:  venv\\Scripts\\python.exe tests/test_setups.py
+"""
+
+import sys
+import traceback
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from agent import setups  # noqa: E402
+
+
+# --- fixtures ------------------------------------------------------------------------
+
+def bars(closes, volume=1_000_000.0):
+    """Bars with no wick, which is what resampled close-only data gives."""
+    return [{"time": f"t{i:03d}", "close": float(c), "high": float(c), "low": float(c),
+             "volume": volume} for i, c in enumerate(closes)]
+
+
+def sell_block_path():
+    """A slow decline, a clean five-bar rally, then an impulsive drop.
+
+    The rally runs 96, 97, 98, 99, 100 so the sell block's edges are known exactly.
+    """
+    decline = [100 - i * 0.125 for i in range(40)]     # 100.0 down to 95.125
+    rally = [96.0, 97.0, 98.0, 99.0, 100.0]
+    drop = [90.0, 85.0, 80.0, 78.0, 76.0, 75.0]
+    tail = [75.0 + (0.1 if i % 2 else -0.1) for i in range(10)]
+    return decline + rally + drop + tail
+
+
+def read_for(trend, ribbon, rsi=50.0, stoch_state="neutral", label="Daily", macd="flat"):
+    """A hand-built timeframe read, for testing the decision rules on their own."""
+    return {
+        "label": label, "available": True, "price": 100.0, "trend": trend,
+        "event": None, "structure": {"available": True, "trend": trend},
+        "ribbon": ribbon, "rsi": rsi,
+        "stoch": {"k": 10.0 if stoch_state == "oversold" else
+                       90.0 if stoch_state == "overbought" else 50.0,
+                  "d": 50.0, "state": stoch_state, "bias": "bearish", "rising": False},
+        "macd": {"bias": macd, "histogram": 0.0, "crossed": None, "rising": False},
+        "blocks": [], "resistance": [], "support": [], "series": [],
+        "ma": {}, "threshold_pct": 2.0, "noise_pct": 0.7, "bars": 100,
+    }
+
+
+# --- the rule that matters most ------------------------------------------------------
+
+def test_an_oversold_oscillator_never_creates_a_long():
+    """A bearish chart that is deeply oversold must not come out LONG.
+
+    This is the bug the first version shipped with: RSI 14 and %K 2 on a downtrend scored
+    +6 LONG, because oversold was allowed to vote for a side instead of only against one.
+    """
+    daily = read_for("bearish", "bearish", rsi=12.0, stoch_state="oversold")
+    four = read_for("bearish", "bearish", rsi=14.0, stoch_state="oversold", label="4H")
+    out = setups.decide(daily, four)
+    assert out["direction"] != "long", out["direction"]
+    assert out["score"] < 0, out["score"]
+
+
+def test_an_oversold_oscillator_does_brake_a_short():
+    """It can't make a long, but it can say this is a poor place to start a short."""
+    daily = read_for("bearish", "bearish", rsi=12.0, stoch_state="oversold")
+    four = read_for("bearish", "bearish", rsi=14.0, stoch_state="oversold", label="4H")
+    out = setups.decide(daily, four)
+    assert out["direction"] == "short"
+    assert len(out["brakes"]) >= setups.STRETCHED_BRAKE_COUNT
+    assert out["timing"] == "stretched"
+
+
+def test_brakes_only_apply_against_the_chosen_side():
+    """An oversold reading is irrelevant to a long; it must not appear as a brake."""
+    daily = read_for("bullish", "bullish", rsi=25.0, stoch_state="oversold")
+    four = read_for("bullish", "bullish", rsi=25.0, stoch_state="oversold", label="4H")
+    out = setups.decide(daily, four)
+    assert out["direction"] == "long"
+    assert out["brakes"] == []
+
+
+def test_stretched_timing_cuts_conviction_without_flipping_the_side():
+    stretched = setups.decide(
+        read_for("bearish", "bearish", rsi=12.0, stoch_state="oversold"),
+        read_for("bearish", "bearish", rsi=14.0, stoch_state="oversold", label="4H"))
+    clean = setups.decide(
+        read_for("bearish", "bearish", rsi=50.0),
+        read_for("bearish", "bearish", rsi=50.0, label="4H"))
+    assert stretched["direction"] == clean["direction"] == "short"
+    assert stretched["conviction"] < clean["conviction"]
+
+
+def test_the_entry_timeframe_gets_no_vote_on_direction():
+    daily = read_for("bearish", "bearish")
+    four = read_for("bearish", "bearish", label="4H")
+    entry = read_for("bullish", "bullish", label="1H")
+    with_entry = setups.decide(daily, four, entry)
+    without = setups.decide(daily, four)
+    assert with_entry["score"] == without["score"]
+    assert with_entry["direction"] == "short"
+
+
+def test_a_long_against_a_bearish_weekly_is_flagged_counter_trend():
+    out = setups.decide(read_for("bullish", "bullish"),
+                        read_for("bullish", "bullish", label="4H"),
+                        weekly_trend="bearish")
+    assert out["direction"] == "long"
+    assert out["counter_trend"] is True
+    assert "counter-trend" in out["summary"].lower()
+
+
+def test_the_weekly_is_weighted_like_the_daily():
+    neutral = setups.decide(read_for("ranging", "mixed"),
+                            read_for("ranging", "mixed", label="4H"))
+    weekly = setups.decide(read_for("ranging", "mixed"),
+                           read_for("ranging", "mixed", label="4H"),
+                           weekly_trend="bearish")
+    assert neutral["score"] == 0
+    assert weekly["score"] == -2
+
+
+def test_no_side_without_enough_agreement():
+    out = setups.decide(read_for("ranging", "mixed"),
+                        read_for("bullish", "mixed", label="4H"))
+    assert out["direction"] == "none"
+    assert not out["plan"]["available"]
+
+
+# --- resampling ----------------------------------------------------------------------
+
+def test_resampling_anchors_the_last_bar_on_the_newest_point():
+    points = bars(range(1, 12))                 # 11 points into 4-point buckets
+    out = setups.resample(points, 4)
+    assert len(out) == 2                        # the leading remainder of 3 is dropped
+    assert out[-1]["close"] == 11
+    assert out[-1]["time"] == points[-1]["time"]
+
+
+def test_resampling_takes_the_latest_volume_and_never_sums_it():
+    """CoinGecko's volume is a rolling 24h total, so summing would quadruple it."""
+    points = [{"time": f"t{i}", "close": 100.0, "volume": 1_000.0} for i in range(8)]
+    out = setups.resample(points, 4)
+    assert all(b["volume"] == 1_000.0 for b in out), [b["volume"] for b in out]
+
+
+def test_a_resampled_bar_spans_the_closes_inside_it():
+    out = setups.resample(bars([10, 30, 20, 25]), 4)
+    assert out[0]["high"] == 30 and out[0]["low"] == 10 and out[0]["close"] == 25
+
+
+# --- the adaptive threshold ----------------------------------------------------------
+
+def test_the_threshold_scales_with_the_instrument():
+    calm = [100 * (1.002 if i % 2 else 0.998) ** 1 for i in range(100)]
+    wild = [100 * (1.05 if i % 2 else 0.95) ** 1 for i in range(100)]
+    assert setups.adaptive_threshold(wild) > setups.adaptive_threshold(calm)
+
+
+def test_the_threshold_stays_inside_its_clamps():
+    flat = [100.0] * 80
+    insane = [100 * (3.0 if i % 2 else 0.33) for i in range(80)]
+    assert setups.adaptive_threshold(flat) == setups.MIN_SWING_PCT
+    assert setups.adaptive_threshold(insane) == setups.MAX_SWING_PCT
+
+
+def test_the_threshold_is_the_noise_floor_times_the_multiple():
+    path = [100 * (1.01 ** i) for i in range(60)]      # a steady 1% per bar
+    noise = setups.median_abs_move(path)
+    assert abs(noise - 1.0) < 0.01
+    assert abs(setups.adaptive_threshold(path) - noise * setups.SWING_NOISE_MULTIPLE) < 0.01
+
+
+# --- order blocks --------------------------------------------------------------------
+
+def test_a_sell_block_forms_on_the_run_before_an_impulsive_drop():
+    path = sell_block_path()
+    b = bars(path)
+    noise = setups.median_abs_move(path)
+    blocks = setups.order_blocks(b, setups.adaptive_threshold(path), noise)
+    sells = [x for x in blocks if x["kind"] == "sell"]
+    assert sells, blocks
+    block = sells[0]
+    assert block["top"] == 100.0, block
+    assert block["bottom"] == 96.0, block     # the five-bar rally, capped by OB_MAX_RUN
+    assert block["impulse_pct"] < 0
+
+
+def test_a_block_is_dropped_once_price_closes_through_its_far_side():
+    path = sell_block_path() + [101.0, 104.0, 108.0]   # reclaimed well above the zone
+    b = bars(path)
+    noise = setups.median_abs_move(path)
+    blocks = setups.order_blocks(b, setups.adaptive_threshold(path), noise)
+    assert not any(x["kind"] == "sell" and x["top"] == 100.0 for x in blocks), blocks
+
+
+def test_a_drift_leaves_no_block():
+    """Only an impulsive leg leaves a block; a slow grind does not."""
+    path = [100 - i * 0.05 for i in range(120)]
+    noise = setups.median_abs_move(path)
+    assert setups.order_blocks(bars(path), setups.adaptive_threshold(path), noise) == []
+
+
+def test_a_block_price_sits_inside_is_active():
+    path = sell_block_path() + [97.0]        # back inside the 96-100 zone
+    b = bars(path)
+    noise = setups.median_abs_move(path)
+    blocks = setups.order_blocks(b, setups.adaptive_threshold(path), noise)
+    sells = [x for x in blocks if x["kind"] == "sell" and x["top"] == 100.0]
+    assert sells and sells[0]["status"] == "active", blocks
+
+
+def test_pick_block_wants_the_matching_side():
+    sell = {"kind": "sell", "status": "fresh", "index": 5}
+    buy = {"kind": "buy", "status": "fresh", "index": 9}
+    assert setups.pick_block([sell, buy], "short") is sell
+    assert setups.pick_block([sell, buy], "long") is buy
+    assert setups.pick_block([buy], "short") is None
+
+
+def test_pick_block_prefers_an_active_zone_over_an_older_fresh_one():
+    active = {"kind": "sell", "status": "active", "index": 2}
+    fresh = {"kind": "sell", "status": "fresh", "index": 40}
+    assert setups.pick_block([fresh, active], "short") is active
+
+
+# --- the plan ------------------------------------------------------------------------
+
+def plan_read(support=(), resistance=()):
+    return {
+        "price": 100.0,
+        "support": [{"price": p, "time": "t", "distance_pct": 0.0} for p in support],
+        "resistance": [{"price": p, "time": "t", "distance_pct": 0.0} for p in resistance],
+    }
+
+
+def test_the_target_is_the_next_structural_level_below_for_a_short():
+    block = {"kind": "sell", "bottom": 104.0, "top": 108.0, "mid": 106.0,
+             "status": "fresh", "index": 50, "distance_pct": 4.0}
+    plan = setups.build_plan("short", block, plan_read(support=(95.0, 88.0)))
+    assert plan["target"] == 95.0                   # the NEAREST one below, not the far one
+    assert plan["stop"] > block["top"]              # beyond the far edge
+    assert plan["entry_low"] == 104.0 and plan["entry_high"] == 108.0
+    assert plan["rr"] > 0
+
+
+def test_entry_is_the_near_edge_so_the_reward_risk_is_not_flattered():
+    """Price reaches the bottom of a sell zone first, so that is where risk is measured.
+
+    Measuring from the midpoint assumes a fill halfway through the zone that may never
+    happen, and it shrinks the stop distance: on live BTC it turned a 4.5:1 setup into a
+    7.9:1 one without anything about the chart changing.
+    """
+    block = {"kind": "sell", "bottom": 104.0, "top": 108.0, "mid": 106.0,
+             "status": "fresh", "index": 50, "distance_pct": 4.0}
+    read = plan_read(support=(95.0,))
+    short = setups.build_plan("short", block, read)
+    assert short["entry"] == 104.0                  # the near edge, not the 106.0 midpoint
+    mid_risk = abs(short["stop"] - block["mid"])
+    assert abs(short["stop"] - short["entry"]) > mid_risk
+
+    buy = {"kind": "buy", "bottom": 92.0, "top": 96.0, "mid": 94.0,
+           "status": "fresh", "index": 50, "distance_pct": -4.0}
+    assert setups.build_plan("long", buy, plan_read(resistance=(105.0,)))["entry"] == 96.0
+
+
+def test_no_structural_level_means_no_target_rather_than_an_invented_one():
+    block = {"kind": "sell", "bottom": 104.0, "top": 108.0, "mid": 106.0,
+             "status": "fresh", "index": 50, "distance_pct": 4.0}
+    plan = setups.build_plan("short", block, plan_read(support=()))
+    assert plan["available"] is True
+    assert plan["target"] is None
+    assert plan["rr"] is None
+    assert "doesn't offer one" in plan["no_target_reason"]
+
+
+def test_no_block_means_no_plan():
+    plan = setups.build_plan("short", None, plan_read(support=(95.0,)))
+    assert plan["available"] is False
+    assert "order block" in plan["reason"]
+
+
+def test_a_long_plan_mirrors_a_short_one():
+    block = {"kind": "buy", "bottom": 92.0, "top": 96.0, "mid": 94.0,
+             "status": "fresh", "index": 50, "distance_pct": -4.0}
+    plan = setups.build_plan("long", block, plan_read(resistance=(105.0, 120.0)))
+    assert plan["target"] == 105.0
+    assert plan["stop"] < block["bottom"]
+
+
+# --- indicators ----------------------------------------------------------------------
+
+def test_a_near_zero_macd_histogram_reads_flat_not_directional():
+    """A perfectly linear ramp drives the histogram to zero; its sign is rounding noise."""
+    assert setups.compute_macd([100.0 + i for i in range(80)])["bias"] == "flat"
+
+
+def test_macd_turns_bullish_on_an_accelerating_rise():
+    path = [100 * (1.0 + 0.0004 * i) ** i for i in range(80)]
+    assert setups.compute_macd(path)["bias"] == "bullish"
+
+
+def test_the_stochastic_pins_to_its_bounds():
+    rising = [{"close": float(i), "high": float(i), "low": float(i)} for i in range(60)]
+    assert setups.compute_stochastic(rising)["k"] == 100.0
+    falling = list(reversed(rising))
+    assert setups.compute_stochastic(falling)["k"] == 0.0
+
+
+def test_the_stochastic_survives_a_flat_window():
+    flat = [{"close": 100.0, "high": 100.0, "low": 100.0} for _ in range(60)]
+    assert setups.compute_stochastic(flat)["k"] == 100.0     # defined, not a ZeroDivision
+
+
+def test_ema_and_sma_series_line_up_with_their_windows():
+    values = [float(i) for i in range(1, 61)]
+    assert len(setups.ema_series(values, 10)) == len(values) - 10 + 1
+    sma = setups.sma_series(values, 10)
+    assert len(sma) == len(values) - 10 + 1
+    assert abs(sma[-1] - sum(values[-10:]) / 10) < 1e-9
+
+
+def test_indicators_return_empty_rather_than_raising_on_short_history():
+    assert setups.compute_macd([100.0, 101.0]) == {}
+    assert setups.compute_stochastic([{"close": 1.0, "high": 1.0, "low": 1.0}]) == {}
+    assert setups.ema_series([1.0], 10) == []
+
+
+def test_the_ribbon_needs_price_on_the_right_side_of_the_averages():
+    up = {"ema_fast": 110.0, "ema_slow": 105.0, "ema_trend": 90.0, "sma_mid": 100.0}
+    assert setups.ribbon_bias(115.0, up) == "bullish"
+    assert setups.ribbon_bias(85.0, up) == "mixed"      # stacked up, price below: not bullish
+    down = {"ema_fast": 90.0, "ema_slow": 95.0, "ema_trend": 110.0, "sma_mid": 100.0}
+    assert setups.ribbon_bias(85.0, down) == "bearish"
+
+
+# --- whole-timeframe read ------------------------------------------------------------
+
+def test_read_timeframe_refuses_rather_than_guessing_on_thin_history():
+    out = setups.read_timeframe(bars([100.0] * 12), "4H")
+    assert out["available"] is False
+
+
+def test_read_timeframe_trims_the_charting_series():
+    out = setups.read_timeframe(bars([100 + (i % 7) for i in range(400)]), "4H")
+    assert out["available"] is True
+    assert len(out["series"]) == setups.CHART_BARS
+
+
+if __name__ == "__main__":
+    tests = [(name, fn) for name, fn in sorted(globals().items())
+             if name.startswith("test_") and callable(fn)]
+    failures = 0
+    for name, fn in tests:
+        try:
+            fn()
+            print(f"  pass  {name}")
+        except AssertionError:
+            failures += 1
+            frame = traceback.extract_tb(sys.exc_info()[2])[-1]
+            print(f"  FAIL  {name}  (line {frame.lineno}: {frame.line})")
+        except Exception as exc:  # noqa: BLE001
+            failures += 1
+            print(f"  ERROR {name}  {type(exc).__name__}: {exc}")
+    print(f"\n{len(tests) - failures}/{len(tests)} passed")
+    sys.exit(1 if failures else 0)
