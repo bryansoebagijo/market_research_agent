@@ -26,6 +26,24 @@ TTL_DETAIL = 180
 # match `money()` and the way the figures are written everywhere else on these pages.
 MONEY_AXIS_LABEL = "replace(format(datum.value, '$~s'), 'G', 'B')"
 
+# ---------- candlestick palette ----------
+# Matched to a dark TradingView chart, because that is what the setups are read against
+# and two colour languages for the same candle is a needless translation step.
+TV_UP, TV_DOWN = "#26a69a", "#ef5350"
+TV_GRID = "#8a8f98"
+# The ribbon from the owner's own chart layout: two golds, a red slow EMA, a blue SMA.
+MA_COLOURS = {
+    "EMA 13": "#ffd54f",
+    "EMA 21": "#ff9800",
+    "EMA 100": "#ef5350",
+    "SMA 50": "#42a5f5",
+}
+MA_KEYS = (("ema_fast", "EMA 13"), ("ema_slow", "EMA 21"),
+           ("ema_trend", "EMA 100"), ("sma_mid", "SMA 50"))
+ZONE_COLOURS = {"sell block": "#ab47bc", "buy block": "#26a69a"}
+LEVEL_COLOURS = {"resistance": "#2962ff", "support": "#089981"}
+PLAN_COLOURS = {"target → entry": "#089981", "entry → stop": "#f23645"}
+
 
 # ---------- cached data accessors ----------
 
@@ -882,6 +900,174 @@ def money(value, decimals: int = 2) -> str:
         if n >= cutoff:
             return f"{sign}${n / cutoff:.2f}{suffix}"
     return f"{sign}${n:,.{decimals}f}"
+
+
+def setup_chart(read: dict, plan: dict, levels_shown: int = 3, height: int = 460):
+    """A candlestick chart of one timeframe with the whole setup drawn on it.
+
+    Laid out the way the same thing would be drawn by hand on TradingView: the trade's
+    reward and risk as green and red bands, the order blocks as shaded zones, support and
+    resistance as horizontal lines, and the moving-average ribbon over the candles.
+
+    Two honest departures from a real exchange chart, both forced by the data rather than
+    chosen, and both stated in the caption beside it:
+
+      * Candles are built by resampling a CLOSE-ONLY series, so a bar's open is the first
+        close inside it and its wicks reach only as far as the closes did. Real wicks are
+        longer. That is the same approximation every level on this page already uses.
+      * The volume panel is a LINE, not bars, because CoinGecko reports a rolling
+        24-hour total rather than the volume traded in each bar (measured: BTC's hourly
+        readings sit at ~$33B against a ~$30B headline). Drawing that as per-bar volume
+        bars would look like TradingView's and mean something entirely different.
+    """
+    series = read.get("series") or []
+    if len(series) < 10:
+        return None
+
+    df = pd.DataFrame(series)
+    df["time"] = pd.to_datetime(df["time"])
+    if not {"open", "high", "low", "close"}.issubset(df.columns):
+        return None
+    lo, hi = float(df["low"].min()), float(df["high"].max())
+    money_axis = alt.Axis(format="$,.6~f", grid=True, gridOpacity=0.12, gridColor=TV_GRID)
+    x_axis = alt.X("time:T", title=None,
+                   axis=alt.Axis(grid=True, gridOpacity=0.08, gridColor=TV_GRID, format="%b %d"))
+    y_price = alt.Y("close:Q", title=None, scale=alt.Scale(zero=False, nice=False,
+                                                           domain=[lo * 0.985, hi * 1.015]),
+                    axis=money_axis)
+    layers = []
+
+    # --- the trade, as the two bands a position tool draws -----------------------
+    bands = []
+    if plan.get("available"):
+        entry, stop = plan["entry"], plan["stop"]
+        bands.append({"lo": min(entry, stop), "hi": max(entry, stop), "band": "entry → stop"})
+        if plan.get("target"):
+            bands.append({"lo": min(entry, plan["target"]), "hi": max(entry, plan["target"]),
+                          "band": "target → entry"})
+    if bands:
+        layers.append(
+            alt.Chart(pd.DataFrame(bands))
+            .mark_rect(opacity=0.18)
+            .encode(
+                y=alt.Y("lo:Q", scale=alt.Scale(zero=False)), y2="hi:Q",
+                color=alt.Color("band:N", scale=alt.Scale(domain=list(PLAN_COLOURS),
+                                                          range=list(PLAN_COLOURS.values())),
+                                legend=alt.Legend(title="Trade", orient="top", offset=4)),
+                tooltip=[alt.Tooltip("band:N", title="Band"),
+                         alt.Tooltip("lo:Q", title="From", format="$,.6~f"),
+                         alt.Tooltip("hi:Q", title="To", format="$,.6~f")],
+            )
+        )
+
+    # --- order blocks ------------------------------------------------------------
+    # Only those overlapping the visible range; an old block 100% away would otherwise
+    # stretch the y-scale until the candles collapse into a flat line.
+    blocks = [b for b in read.get("blocks", [])
+              if b["bottom"] <= hi * 1.15 and b["top"] >= lo * 0.85]
+    if blocks:
+        layers.append(
+            alt.Chart(pd.DataFrame([
+                {"bottom": b["bottom"], "top": b["top"], "status": b["status"],
+                 "zone": "sell block" if b["kind"] == "sell" else "buy block",
+                 "impulse": b["impulse_pct"]}
+                for b in blocks
+            ]))
+            .mark_rect(opacity=0.17, stroke="#ffffff", strokeOpacity=0.12, strokeWidth=1)
+            .encode(
+                y=alt.Y("bottom:Q", scale=alt.Scale(zero=False)), y2="top:Q",
+                color=alt.Color("zone:N", scale=alt.Scale(domain=list(ZONE_COLOURS),
+                                                          range=list(ZONE_COLOURS.values())),
+                                legend=alt.Legend(title="Order blocks", orient="top", offset=4)),
+                tooltip=[alt.Tooltip("zone:N", title="Zone"),
+                         alt.Tooltip("status:N", title="Status"),
+                         alt.Tooltip("bottom:Q", title="From", format="$,.6~f"),
+                         alt.Tooltip("top:Q", title="To", format="$,.6~f"),
+                         alt.Tooltip("impulse:Q", title="Impulse %", format="+.1f")],
+            )
+        )
+
+    # --- support and resistance --------------------------------------------------
+    rows = ([{"level": l["price"], "kind": "resistance"}
+             for l in (read.get("resistance") or [])[:levels_shown]]
+            + [{"level": l["price"], "kind": "support"}
+               for l in (read.get("support") or [])[:levels_shown]])
+    rows = [r for r in rows if lo * 0.85 <= r["level"] <= hi * 1.15]
+    if rows:
+        layers.append(
+            alt.Chart(pd.DataFrame(rows))
+            .mark_rule(strokeWidth=1.3, opacity=0.85)
+            .encode(
+                y=alt.Y("level:Q", scale=alt.Scale(zero=False)),
+                color=alt.Color("kind:N", scale=alt.Scale(domain=list(LEVEL_COLOURS),
+                                                          range=list(LEVEL_COLOURS.values())),
+                                legend=alt.Legend(title="Levels", orient="top", offset=4)),
+                tooltip=[alt.Tooltip("kind:N", title=""),
+                         alt.Tooltip("level:Q", title="Price", format="$,.6~f")],
+            )
+        )
+
+    # --- the moving-average ribbon ------------------------------------------------
+    ma_rows = [{"time": b["time"], "series": label, "value": b[key]}
+               for b in series for key, label in MA_KEYS if b.get(key) is not None]
+    if ma_rows:
+        ma_df = pd.DataFrame(ma_rows)
+        ma_df["time"] = pd.to_datetime(ma_df["time"])
+        present = [label for _, label in MA_KEYS if label in set(ma_df["series"])]
+        layers.append(
+            alt.Chart(ma_df)
+            .mark_line(strokeWidth=1.3, opacity=0.9)
+            .encode(
+                x=x_axis, y=alt.Y("value:Q", scale=alt.Scale(zero=False)),
+                color=alt.Color("series:N",
+                                scale=alt.Scale(domain=present,
+                                                range=[MA_COLOURS[p] for p in present]),
+                                legend=alt.Legend(title=None, orient="top", offset=4)),
+            )
+        )
+
+    # --- the candles --------------------------------------------------------------
+    candle = alt.Chart(df).encode(
+        x=x_axis,
+        color=alt.condition("datum.close >= datum.open",
+                            alt.value(TV_UP), alt.value(TV_DOWN)),
+    )
+    layers.append(candle.mark_rule(strokeWidth=1).encode(
+        y=alt.Y("low:Q", title=None, scale=alt.Scale(zero=False), axis=money_axis),
+        y2="high:Q",
+    ))
+    layers.append(candle.mark_bar(size=4).encode(
+        y=alt.Y("open:Q", scale=alt.Scale(zero=False)), y2="close:Q",
+        tooltip=[alt.Tooltip("time:T", title="Bar", format="%b %d %H:%M"),
+                 alt.Tooltip("open:Q", title="Open", format="$,.6~f"),
+                 alt.Tooltip("high:Q", title="High", format="$,.6~f"),
+                 alt.Tooltip("low:Q", title="Low", format="$,.6~f"),
+                 alt.Tooltip("close:Q", title="Close", format="$,.6~f")],
+    ))
+
+    price = (alt.layer(*layers)
+             .properties(height=height, width="container")
+             .encode(y=y_price)
+             .resolve_scale(color="independent"))
+
+    if "volume" not in df.columns or df["volume"].isna().all():
+        return price
+
+    volume = (
+        alt.Chart(df)
+        .mark_area(opacity=0.28, color="#4c78a8", line={"color": "#4c78a8", "strokeWidth": 1})
+        .encode(
+            x=alt.X("time:T", title=None, axis=alt.Axis(labels=False, ticks=False, grid=False)),
+            y=alt.Y("volume:Q", title=None,
+                    scale=alt.Scale(zero=False),
+                    axis=alt.Axis(format="$~s", labelExpr=MONEY_AXIS_LABEL, tickCount=3,
+                                  grid=False)),
+            tooltip=[alt.Tooltip("time:T", title="Bar", format="%b %d %H:%M"),
+                     alt.Tooltip("volume:Q", title="24h volume", format="$,.4~s")],
+        )
+        .properties(height=80, width="container")
+    )
+    return alt.vconcat(price, volume, spacing=4).resolve_scale(x="shared", color="independent")
 
 
 def price_level(value) -> str:

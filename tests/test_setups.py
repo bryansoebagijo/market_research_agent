@@ -367,6 +367,73 @@ def test_read_timeframe_trims_the_charting_series():
     assert len(out["series"]) == setups.CHART_BARS
 
 
+# --- candles and the ribbon ----------------------------------------------------------
+
+def test_a_resampled_candle_has_an_open_that_cannot_escape_its_wick():
+    """The open is the bucket's first close, so a body can never poke out of its wick."""
+    out = setups.resample(bars([10, 30, 20, 25, 5, 40, 15, 35]), 4)
+    assert len(out) == 2
+    first = out[0]
+    assert first["open"] == 10 and first["close"] == 25
+    assert first["low"] == 10 and first["high"] == 30
+    for bar in out:
+        assert bar["low"] <= bar["open"] <= bar["high"], bar
+        assert bar["low"] <= bar["close"] <= bar["high"], bar
+
+
+def test_every_charting_bar_carries_an_open():
+    """The chart draws candles, so a series missing opens would silently render nothing."""
+    read = setups.read_timeframe(bars([100 + (i % 11) for i in range(300)]), "4H")
+    assert all("open" in b for b in read["series"])
+
+
+def test_a_bar_without_an_open_gets_one_from_the_previous_close():
+    """A period opens where the last one closed. Without this the daily chart is blank."""
+    plain = [{"time": "t0", "close": 100.0, "high": 100.0, "low": 100.0},
+             {"time": "t1", "close": 110.0, "high": 110.0, "low": 110.0},
+             {"time": "t2", "close": 90.0, "high": 90.0, "low": 90.0}]
+    out = setups.with_opens(plain)
+    assert out[0]["open"] == 100.0           # no predecessor: opens at its own close
+    assert out[1]["open"] == 100.0           # the previous close
+    assert out[2]["open"] == 110.0
+    for bar in out:                          # the body still cannot escape the wick
+        assert bar["low"] <= bar["open"] <= bar["high"], bar
+
+
+def test_with_opens_leaves_a_real_candle_alone():
+    candle = {"time": "t", "open": 5.0, "close": 7.0, "high": 9.0, "low": 4.0}
+    assert setups.with_opens([candle])[0]["open"] == 5.0
+
+
+def test_moving_averages_line_up_with_the_bars_they_describe():
+    """An EMA(100) series starts 99 bars late; the chart must not have to know that."""
+    closes = [float(100 + i) for i in range(300)]
+    all_bars = bars(closes)
+    shown = setups.with_moving_averages(all_bars[-50:], closes)
+    assert len(shown) == 50
+    # The last bar's attached values must equal the indicators computed over everything.
+    last = shown[-1]
+    assert abs(last["ema_fast"] - setups.compute_ema(closes, setups.EMA_FAST)) < 1e-6
+    assert abs(last["ema_slow"] - setups.compute_ema(closes, setups.EMA_SLOW)) < 1e-6
+    assert abs(last["ema_trend"] - setups.compute_ema(closes, setups.EMA_TREND)) < 1e-6
+    assert abs(last["sma_mid"] - sum(closes[-setups.SMA_MID:]) / setups.SMA_MID) < 1e-6
+
+
+def test_a_slow_average_is_absent_rather_than_wrong_on_short_history():
+    """With 60 closes there is no EMA(100); the bar must omit it, not carry a stand-in."""
+    closes = [float(100 + i) for i in range(60)]
+    shown = setups.with_moving_averages(bars(closes)[-10:], closes)
+    assert all("ema_trend" not in b for b in shown)
+    assert all("ema_fast" in b for b in shown)
+
+
+def test_with_moving_averages_does_not_mutate_the_bars_it_was_given():
+    closes = [float(100 + i) for i in range(200)]
+    source = bars(closes)
+    setups.with_moving_averages(source[-20:], closes)
+    assert all("ema_fast" not in b for b in source)
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]

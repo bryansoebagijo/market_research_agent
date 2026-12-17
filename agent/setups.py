@@ -111,7 +111,7 @@ def resample(points: list[dict], per_bucket: int) -> list[dict]:
     that must be whole-numbered. An incomplete bucket at the START is dropped instead.
     """
     if per_bucket <= 1:
-        return [dict(p, high=p["close"], low=p["close"]) for p in points]
+        return [dict(p, open=p["close"], high=p["close"], low=p["close"]) for p in points]
     bars: list[dict] = []
     for end in range(len(points), 0, -per_bucket):
         chunk = points[max(0, end - per_bucket):end]
@@ -120,6 +120,12 @@ def resample(points: list[dict], per_bucket: int) -> list[dict]:
         closes = [p["close"] for p in chunk]
         bars.append({
             "time": chunk[-1]["time"],
+            # The bucket's first close stands in for the open, which makes a real candle
+            # out of a close-only series. It sits inside the high/low by construction, so
+            # the body can never escape the wick — but it is the first close INSIDE the
+            # period, not the price the period opened at, so bodies are slightly narrower
+            # than on an exchange chart and candles don't butt up against each other.
+            "open": closes[0],
             "close": closes[-1],
             "high": max(closes),
             "low": min(closes),
@@ -241,6 +247,54 @@ def moving_averages(closes: list[float]) -> dict:
         "ema_trend": compute_ema(closes, EMA_TREND),
         "sma_mid": sma50[-1] if sma50 else None,
     }
+
+
+def with_opens(bars: list[dict]) -> list[dict]:
+    """Make sure every bar has an open, so a candle chart can always be drawn.
+
+    Bars built by `resample` already carry one. Bars assembled by hand from a daily close
+    series do not, and a chart given those renders nothing at all rather than complaining
+    — a silent blank is the worst failure mode available here. A period opens where the
+    last one closed, so the previous close is the right stand-in; the first bar has no
+    predecessor and opens at its own close.
+    """
+    out = []
+    for i, bar in enumerate(bars):
+        if "open" in bar:
+            out.append(bar)
+            continue
+        opened = bars[i - 1]["close"] if i else bar["close"]
+        out.append(dict(bar, open=opened,
+                        # Keep the body inside the wick: a gap between one close and the
+                        # next would otherwise push the open outside the bar's own range.
+                        high=max(bar["high"], opened), low=min(bar["low"], opened)))
+    return out
+
+
+def with_moving_averages(bars: list[dict], closes: list[float]) -> list[dict]:
+    """Attach each bar's own moving averages, for charting the ribbon.
+
+    `bars` must be the trailing slice of the series `closes` came from. Doing the
+    alignment here means the chart never has to reason about the fact that an EMA(100)
+    series starts 99 bars later than the prices it describes.
+    """
+    out = [dict(b) for b in bars]
+    total, shown = len(closes), len(out)
+    for name, values, period in (
+        ("ema_fast", ema_series(closes, EMA_FAST), EMA_FAST),
+        ("ema_slow", ema_series(closes, EMA_SLOW), EMA_SLOW),
+        ("ema_trend", ema_series(closes, EMA_TREND), EMA_TREND),
+        ("sma_mid", sma_series(closes, SMA_MID), SMA_MID),
+    ):
+        if not values:
+            continue
+        for i, bar in enumerate(out):
+            # Where this bar sits in `closes`, then where that sits in `values`, which
+            # begins at index period-1.
+            j = (total - shown + i) - (period - 1)
+            if 0 <= j < len(values):
+                bar[name] = values[j]
+    return out
 
 
 def ribbon_bias(price: float, mas: dict) -> str:
@@ -405,9 +459,10 @@ def read_timeframe(bars: list[dict], label: str, multiple: float = SWING_NOISE_M
         "available": True,
         "price": price,
         "bars": len(bars),
-        # The recent bars, for charting. Trimmed because a 721-point 1H series makes a
-        # chart no one can read and a payload Streamlit has to hash on every rerun.
-        "series": bars[-CHART_BARS:],
+        # The recent bars, for charting, each carrying its own moving averages. Trimmed
+        # because a 721-point 1H series makes a chart no one can read and a payload
+        # Streamlit has to hash on every rerun.
+        "series": with_moving_averages(with_opens(bars[-CHART_BARS:]), closes),
         "noise_pct": noise,
         "threshold_pct": threshold,
         "structure": structure,

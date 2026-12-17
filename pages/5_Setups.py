@@ -11,12 +11,18 @@ rest of the dashboard over the limit. One coin at a time is both faster to use a
 to the budget.
 """
 
-import altair as alt
 import pandas as pd
 import streamlit as st
 
 from agent import setups
-from ui_common import cached_open_interest, cached_setup, money, pct, price_level
+from ui_common import (
+    cached_open_interest,
+    cached_setup,
+    money,
+    pct,
+    price_level,
+    setup_chart,
+)
 
 st.set_page_config(page_title="Setups · Markets Dashboard", page_icon="🎯", layout="wide")
 st.title("🎯 4H Setups")
@@ -168,6 +174,13 @@ else:
         cols[2].caption(f"{plan['reward_pct']:.1f}% — next structural level")
         cols[3].metric("Reward : risk", f"{plan['rr']:.2f}")
         cols[3].caption("arithmetic off those levels")
+        if plan["rr"] < 1:
+            st.warning(
+                f"Reward:risk is **{plan['rr']:.2f}** — below 1, so this setup risks more "
+                "than the next structural level offers. The direction may still be right; "
+                "the levels just don't pay for it here. A target further out would need a "
+                "level the chart doesn't currently have."
+            )
     else:
         cols[2].metric("Target", "—")
         cols[2].caption(plan["no_target_reason"])
@@ -193,89 +206,22 @@ else:
 
 four = data["four_hour"]
 
-
-def setup_chart(read: dict, plan: dict) -> alt.LayerChart | None:
-    """The 4H series with its order blocks shaded and its levels drawn across."""
-    series = read.get("series") or []
-    if len(series) < 10:
-        return None
-    df = pd.DataFrame([{"time": b["time"], "close": b["close"]} for b in series])
-    df["time"] = pd.to_datetime(df["time"])
-    lo, hi = df["close"].min(), df["close"].max()
-
-    price_line = (
-        alt.Chart(df)
-        .mark_line(color="#4c78a8", strokeWidth=1.6)
-        .encode(
-            x=alt.X("time:T", title=None),
-            y=alt.Y("close:Q", title=None, scale=alt.Scale(zero=False),
-                    axis=alt.Axis(format="$,.4~f")),
-            tooltip=[alt.Tooltip("time:T", title="Time"),
-                     alt.Tooltip("close:Q", title="Price", format="$,.6~f")],
-        )
-    )
-    layers = [price_line]
-
-    # Order blocks as shaded bands. Only those near the visible range, or the chart
-    # squashes into a line when an old block sits 100% away.
-    blocks = [b for b in read.get("blocks", [])
-              if b["bottom"] <= hi * 1.15 and b["top"] >= lo * 0.85]
-    if blocks:
-        bdf = pd.DataFrame([
-            {"bottom": b["bottom"], "top": b["top"],
-             "kind": "sell zone" if b["kind"] == "sell" else "buy zone",
-             "status": b["status"]}
-            for b in blocks
-        ])
-        layers.append(
-            alt.Chart(bdf)
-            .mark_rect(opacity=0.16)
-            .encode(
-                y=alt.Y("bottom:Q", scale=alt.Scale(zero=False)),
-                y2="top:Q",
-                color=alt.Color("kind:N", scale=alt.Scale(
-                    domain=["sell zone", "buy zone"], range=[SHORT, LONG]),
-                    legend=alt.Legend(title=None, orient="top")),
-                tooltip=[alt.Tooltip("kind:N", title="Zone"),
-                         alt.Tooltip("status:N", title="Status"),
-                         alt.Tooltip("bottom:Q", title="From", format="$,.6~f"),
-                         alt.Tooltip("top:Q", title="To", format="$,.6~f")],
-            )
-        )
-
-    # Stop and target as rules, so the plan is visible on the chart rather than only in
-    # the numbers above it.
-    marks = []
-    if plan.get("available"):
-        marks.append({"level": plan["stop"], "what": "stop"})
-        if plan.get("target"):
-            marks.append({"level": plan["target"], "what": "target"})
-    if marks:
-        mdf = pd.DataFrame(marks)
-        layers.append(
-            alt.Chart(mdf)
-            .mark_rule(strokeDash=[5, 4], strokeWidth=1.4)
-            .encode(
-                y=alt.Y("level:Q", scale=alt.Scale(zero=False)),
-                color=alt.Color("what:N", scale=alt.Scale(
-                    domain=["stop", "target"], range=["#d1495b", "#2e9e5b"]),
-                    legend=alt.Legend(title=None, orient="top")),
-                tooltip=[alt.Tooltip("what:N", title=""),
-                         alt.Tooltip("level:Q", title="Price", format="$,.6~f")],
-            )
-        )
-
-    return alt.layer(*layers).properties(height=360).resolve_scale(color="independent")
-
-
 chart = setup_chart(four, plan)
 if chart is not None:
-    st.altair_chart(chart, use_container_width=True)
+    st.altair_chart(chart, width="stretch")
     st.caption(
-        "4H closes, with order blocks shaded and the plan's stop and target drawn across. "
-        "Bars are resampled from hourly closes, so there are no wicks — a level here needs "
-        "a **close** beyond it, not a touch, which makes every zone more conservative "
-        "than the same one on a candle chart."
+        "4H candles with the setup drawn on them: the trade's **reward and risk** as the "
+        "green and red bands, **order blocks** shaded, **support and resistance** as "
+        "horizontal lines, and the EMA 13 / 21 / 100 + SMA 50 ribbon over the top. "
+        "Two honest departures from an exchange chart. Candles are resampled from a "
+        "**close-only** series — a bar's open is the first close inside it and its wicks "
+        "reach only as far as the closes did, so real wicks are longer and every level "
+        "here needs a *close* beyond it rather than a touch. And the volume panel is a "
+        "**line, not bars**, because CoinGecko reports a rolling 24-hour total rather "
+        "than each bar's own volume (measured: BTC's hourly readings sit at ~\\$33B "
+        "against a ~\\$30B headline) — drawing that as volume bars would look right "
+        "and mean "
+        "something else entirely."
     )
 
 
