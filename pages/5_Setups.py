@@ -190,7 +190,7 @@ else:
         f"the reward:risk is the conservative reading rather than one measured from a "
         f"fill in the middle of the zone that may never happen. "
         + (f"The zone sits {abs(away):.1f}% away, so price has to move there first."
-           if abs(away) > 0.5 else "")
+           if abs(away) > 0.5 and not plan["price_in_zone"] else "")
     )
 
     if plan["price_in_zone"]:
@@ -210,9 +210,10 @@ chart = setup_chart(four, plan)
 if chart is not None:
     st.altair_chart(chart, width="stretch")
     st.caption(
-        "4H candles with the setup drawn on them: the trade's **reward and risk** as the "
-        "green and red bands, **order blocks** shaded, **support and resistance** as "
-        "horizontal lines, and the EMA 13 / 21 / 100 + SMA 50 ribbon over the top. "
+        "4H candles with **only this trade** drawn on them: its reward and risk as the "
+        "green and red bands, the one order block the entry and stop come from, the one "
+        "level it targets, and the EMA 13 / 21 / 100 + SMA 50 ribbon. Every other block "
+        "and level is context, not this setup, and lives in the panel below instead. "
         "Two honest departures from an exchange chart. Candles are resampled from a "
         "**close-only** series — a bar's open is the first close inside it and its wicks "
         "reach only as far as the closes did, so real wicks are longer and every level "

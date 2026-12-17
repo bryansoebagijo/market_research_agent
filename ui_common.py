@@ -930,6 +930,14 @@ def setup_chart(read: dict, plan: dict, levels_shown: int = 3, height: int = 460
         return None
     lo, hi = float(df["low"].min()), float(df["high"].max())
     money_axis = alt.Axis(format="$,.6~f", grid=True, gridOpacity=0.12, gridColor=TV_GRID)
+    # NOT interactive, deliberately. Altair/Vega-Lite can pan and zoom a chart by binding
+    # an interval selection to the scales, and that part works — but a bound scale sets
+    # its own starting domain and overrides every way of stating one. Tried and rejected:
+    # the scale's own `domain`, the selection's `value`, a fixed pixel width instead of
+    # width="container", binding x only, and dropping the volume panel so there is no
+    # concat. Each opened on roughly 2.6x the series, i.e. a month of blank space either
+    # side of the candles, which is worse than not panning at all. A real draggable chart
+    # here means TradingView's own lightweight-charts library, which is a new dependency.
     x_axis = alt.X("time:T", title=None,
                    axis=alt.Axis(grid=True, gridOpacity=0.08, gridColor=TV_GRID, format="%b %d"))
     y_price = alt.Y("close:Q", title=None, scale=alt.Scale(zero=False, nice=False,
@@ -961,23 +969,32 @@ def setup_chart(read: dict, plan: dict, levels_shown: int = 3, height: int = 460
         )
 
     # --- order blocks ------------------------------------------------------------
-    # Only those overlapping the visible range; an old block 100% away would otherwise
+    # ONLY the block the plan actually uses. Drawing all four stacked overlapping zones
+    # into one purple slab and gave no clue which of them produced the entry and stop.
+    # The full list is still listed in the panel under the chart.
+    # With no plan there is no chosen block, so the rest become the only context left —
+    # and then only those overlapping the visible range, since a block 100% away would
     # stretch the y-scale until the candles collapse into a flat line.
-    blocks = [b for b in read.get("blocks", [])
-              if b["bottom"] <= hi * 1.15 and b["top"] >= lo * 0.85]
-    if blocks:
+    if plan.get("available") and plan.get("block"):
+        blocks = [plan["block"]]
+    else:
+        blocks = [b for b in read.get("blocks", [])
+                  if b["bottom"] <= hi * 1.15 and b["top"] >= lo * 0.85]
+    block_rows = [{"bottom": b["bottom"], "top": b["top"], "status": b["status"],
+                   "zone": "sell block" if b["kind"] == "sell" else "buy block",
+                   "impulse": b["impulse_pct"]}
+                  for b in blocks]
+    # Only the kinds actually drawn: a legend offering "buy block" next to a chart with
+    # one sell zone on it invites you to hunt for a buy zone that isn't there.
+    zones_here = [z for z in ZONE_COLOURS if any(r["zone"] == z for r in block_rows)]
+    if block_rows:
         layers.append(
-            alt.Chart(pd.DataFrame([
-                {"bottom": b["bottom"], "top": b["top"], "status": b["status"],
-                 "zone": "sell block" if b["kind"] == "sell" else "buy block",
-                 "impulse": b["impulse_pct"]}
-                for b in blocks
-            ]))
+            alt.Chart(pd.DataFrame(block_rows))
             .mark_rect(opacity=0.17, stroke="#ffffff", strokeOpacity=0.12, strokeWidth=1)
             .encode(
                 y=alt.Y("bottom:Q", scale=alt.Scale(zero=False)), y2="top:Q",
-                color=alt.Color("zone:N", scale=alt.Scale(domain=list(ZONE_COLOURS),
-                                                          range=list(ZONE_COLOURS.values())),
+                color=alt.Color("zone:N", scale=alt.Scale(domain=zones_here,
+                                                          range=[ZONE_COLOURS[z] for z in zones_here]),
                                 legend=alt.Legend(title="Order blocks", orient="top", offset=4)),
                 tooltip=[alt.Tooltip("zone:N", title="Zone"),
                          alt.Tooltip("status:N", title="Status"),
@@ -988,19 +1005,28 @@ def setup_chart(read: dict, plan: dict, levels_shown: int = 3, height: int = 460
         )
 
     # --- support and resistance --------------------------------------------------
-    rows = ([{"level": l["price"], "kind": "resistance"}
-             for l in (read.get("resistance") or [])[:levels_shown]]
-            + [{"level": l["price"], "kind": "support"}
-               for l in (read.get("support") or [])[:levels_shown]])
+    # ONLY the level the plan aims at: the target. The stop is the block's far edge, not
+    # a swing level, so the target is the single line the plan actually rests on. Drawing
+    # six levels made a ladder with nothing to say which rung the trade used.
+    if plan.get("available"):
+        rows = ([{"level": plan["target"],
+                  "kind": "support" if plan["direction"] == "short" else "resistance"}]
+                if plan.get("target") else [])
+    else:
+        rows = ([{"level": l["price"], "kind": "resistance"}
+                 for l in (read.get("resistance") or [])[:levels_shown]]
+                + [{"level": l["price"], "kind": "support"}
+                   for l in (read.get("support") or [])[:levels_shown]])
     rows = [r for r in rows if lo * 0.85 <= r["level"] <= hi * 1.15]
+    kinds_here = [k for k in LEVEL_COLOURS if any(r["kind"] == k for r in rows)]
     if rows:
         layers.append(
             alt.Chart(pd.DataFrame(rows))
             .mark_rule(strokeWidth=1.3, opacity=0.85)
             .encode(
                 y=alt.Y("level:Q", scale=alt.Scale(zero=False)),
-                color=alt.Color("kind:N", scale=alt.Scale(domain=list(LEVEL_COLOURS),
-                                                          range=list(LEVEL_COLOURS.values())),
+                color=alt.Color("kind:N", scale=alt.Scale(domain=kinds_here,
+                                                          range=[LEVEL_COLOURS[k] for k in kinds_here]),
                                 legend=alt.Legend(title="Levels", orient="top", offset=4)),
                 tooltip=[alt.Tooltip("kind:N", title=""),
                          alt.Tooltip("level:Q", title="Price", format="$,.6~f")],
