@@ -512,6 +512,151 @@ def test_with_moving_averages_does_not_mutate_the_bars_it_was_given():
     assert all("ema_fast" not in b for b in source)
 
 
+# --- exchange candles, order flow and the sizing arithmetic ---------------------------
+
+def fake_kline(open_ms, o, h, l, c, volume, taker_buy, close_ms=None):
+    """One row shaped exactly like Binance's, so the parser is tested on the real layout."""
+    return [open_ms, f"{o:.8f}", f"{h:.8f}", f"{l:.8f}", f"{c:.8f}", f"{volume:.8f}",
+            close_ms if close_ms is not None else open_ms + 14_400_000 - 1,
+            "0", 1234, f"{taker_buy:.8f}", "0", "0"]
+
+
+def klines_from(rows, status=200):
+    """Run binance_klines against a canned response, with no socket involved."""
+    from agent import market_data
+
+    class Reply:
+        status_code = status
+
+        def json(self):
+            return rows
+
+    real = market_data.httpx.get
+    market_data.httpx.get = lambda *a, **k: Reply()
+    try:
+        return market_data.binance_klines("BTC", "4h", 10)
+    finally:
+        market_data.httpx.get = real
+
+
+def test_delta_is_real_order_flow_not_the_candle_direction():
+    """The whole case for the exchange feed: delta is taker-buy minus taker-sell.
+
+    A bar can close UP while more volume was sold into the bid than lifted the offer, and
+    that disagreement is the only thing a CVD panel is for. Inferring delta from whether
+    the candle closed green would make the two agree by construction and say nothing.
+    """
+    # Closes up (100 -> 105) but only 30 of 100 units were aggressive buying.
+    [bar] = klines_from([fake_kline(0, 100, 106, 99, 105, volume=100.0, taker_buy=30.0)])
+    assert bar["close"] > bar["open"]
+    assert bar["delta"] == -40.0          # 30 bought - 70 sold
+    assert bar["delta"] < 0
+
+
+def test_a_bar_still_being_traded_is_flagged_as_unfinished():
+    import time
+
+    now_ms = int(time.time() * 1000)
+    done, live = klines_from([
+        fake_kline(now_ms - 28_800_000, 100, 101, 99, 100, 10.0, 5.0,
+                   close_ms=now_ms - 14_400_001),
+        fake_kline(now_ms - 14_400_000, 100, 101, 99, 100, 10.0, 5.0,
+                   close_ms=now_ms + 1_000_000),
+    ])
+    assert done["closed"] is True
+    assert live["closed"] is False
+
+
+def test_an_unlisted_pair_returns_no_bars_rather_than_raising():
+    """Binance answers 400 for a symbol it does not list, and the page must fall back."""
+    assert klines_from({"code": -1121, "msg": "Invalid symbol."}, status=400) == []
+
+
+def test_one_malformed_row_does_not_lose_the_whole_series():
+    rows = [fake_kline(0, 100, 101, 99, 100, 10.0, 5.0),
+            ["nonsense"],
+            fake_kline(14_400_000, 100, 101, 99, 100, 10.0, 5.0)]
+    assert len(klines_from(rows)) == 2
+
+
+def test_bars_are_stamped_with_the_time_they_opened():
+    """Exchange convention. Close-stamping would label the live bar 4 hours ahead."""
+    [bar] = klines_from([fake_kline(1_700_000_000_000, 100, 101, 99, 100, 10.0, 5.0)])
+    assert bar["time"] == "2023-11-14 22:13"
+
+
+def test_the_r_ladder_runs_away_from_the_stop_in_the_trade_s_direction():
+    """2R must be twice the risk BEYOND the entry, on the profitable side, both ways."""
+    read = {"price": 100.0, "support": [{"price": 85.0, "time": "x"}],
+            "resistance": [{"price": 130.0, "time": "y"}]}
+    long_plan = setups.build_plan(
+        "long", {"bottom": 98.0, "top": 104.0, "kind": "buy", "status": "active",
+                 "distance_pct": 0.0}, read)
+    risk = abs(long_plan["entry"] - long_plan["stop"])
+    for step in long_plan["r_levels"]:
+        assert step["price"] > long_plan["entry"]
+        assert step["price"] == pytest_approx(long_plan["entry"] + step["n"] * risk)
+
+    short_plan = setups.build_plan(
+        "short", {"bottom": 96.0, "top": 102.0, "kind": "sell", "status": "active",
+                  "distance_pct": 0.0}, read)
+    risk = abs(short_plan["entry"] - short_plan["stop"])
+    for step in short_plan["r_levels"]:
+        assert step["price"] < short_plan["entry"]
+        assert step["price"] == pytest_approx(short_plan["entry"] - step["n"] * risk)
+
+
+def test_the_r_ladder_never_replaces_the_structural_target():
+    """The reward:risk must stay measured against the level, not against 3R.
+
+    This is the guardrail on the whole feature: an R ladder that fed the headline ratio
+    would make every setup read a tidy 1:3 and bury the finding that this one pays 0.6.
+    """
+    read = {"price": 100.0, "support": [], "resistance": [{"price": 101.0, "time": "y"}]}
+    plan = setups.build_plan(
+        "long", {"bottom": 98.0, "top": 100.0, "kind": "buy", "status": "active",
+                 "distance_pct": 0.0}, read)
+    assert plan["target"] == 101.0
+    assert plan["rr"] < 1                       # the honest, inconvenient number
+    assert plan["r_levels"][-1]["price"] > 101.0   # 3R is further out, and is NOT used
+
+
+def test_position_size_risks_exactly_what_it_was_told_to():
+    from ui_common import position_size
+
+    sized = position_size(equity=10_000.0, risk_pct=1.0, entry=100.0, stop=96.0)
+    assert sized["risk_usd"] == pytest_approx(100.0)
+    # The point of the whole calculation: units x distance-to-stop == the dollars at risk.
+    assert sized["qty"] * 4.0 == pytest_approx(100.0)
+    assert sized["notional"] == pytest_approx(2_500.0)
+    assert sized["leverage"] == pytest_approx(0.25)
+
+
+def test_position_size_refuses_a_stop_at_the_entry_instead_of_dividing_by_zero():
+    from ui_common import position_size
+
+    assert position_size(10_000.0, 1.0, 100.0, 100.0) is None
+    assert position_size(0.0, 1.0, 100.0, 96.0) is None
+
+
+def test_the_projection_past_the_last_candle_uses_the_median_gap():
+    """One missing bar in the feed must not stretch the projection out to nonsense."""
+    from ui_common import _tv_future
+
+    times = [0, 3600, 7200, 100_000]        # the last gap is a huge outlier
+    forward = _tv_future(times, slots=3)
+    assert forward == [103_600, 107_200, 110_800]
+
+
+def test_a_grade_never_improves_as_conviction_falls():
+    from ui_common import setup_grade
+
+    order = ["D", "C", "B", "B+", "A"]
+    seen = [setup_grade(c / 100) for c in range(0, 101, 5)]
+    assert seen[0] == "D" and seen[-1] == "A"
+    assert all(order.index(a) <= order.index(b) for a, b in zip(seen, seen[1:]))
+
+
 if __name__ == "__main__":
     tests = [(name, fn) for name, fn in sorted(globals().items())
              if name.startswith("test_") and callable(fn)]

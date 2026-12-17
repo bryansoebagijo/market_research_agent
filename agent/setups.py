@@ -95,6 +95,16 @@ STRETCHED_BRAKE_COUNT = 2
 # Bars per bucket when resampling the raw series.
 HOURS_PER_4H = 4
 FIVE_MIN_PER_15M = 3
+
+# How many exchange candles to ask Binance for per timeframe. 400 at 4H is about 66 days,
+# which is enough for a 100-period moving average to exist and for the chart to pan back
+# well past what it opens on. 1000 is the per-request ceiling.
+# Risk multiples drawn beside the structural target, for scaling out.
+R_LADDER = (1, 2, 3)
+
+BINANCE_4H_BARS = 400
+BINANCE_1H_BARS = 500
+BINANCE_15M_BARS = 300
 # How many recent bars each timeframe hands back for charting.
 CHART_BARS = 160
 
@@ -585,6 +595,10 @@ def pick_block(blocks: list[dict], direction: str) -> dict | None:
 def build_plan(direction: str, block: dict | None, read: dict) -> dict:
     """Entry, stop and target as LEVELS — the zone, its far edge, and the next level along.
 
+    Also returns an `r_levels` ladder at 1R/2R/3R off the stop distance, for scaling out.
+    Those are arithmetic rather than structure, and the structural target stays the one
+    the reward:risk is measured against.
+
     Returns `available: False` with a reason rather than inventing numbers when the chart
     doesn't offer them. A missing target is the common case and it is a real finding: it
     means there is no clear structural level to aim at, so the trade has no defined exit.
@@ -624,6 +638,15 @@ def build_plan(direction: str, block: dict | None, read: dict) -> dict:
 
     risk = abs(stop - entry)
     reward = abs(entry - target["price"]) if target else None
+
+    # Scaling-out markers at whole multiples of the risk. These are arithmetic, not
+    # analysis: 2R is simply twice the distance to the stop, and the chart may have
+    # nothing there at all. They are deliberately SECOND to the structural target, which
+    # is a level price has already reacted to. Leading with an R ladder would make every
+    # setup read a tidy 1:3 and quietly bury the finding that this one only offers 0.6.
+    r_levels = [{"n": n, "price": entry - n * risk if short else entry + n * risk}
+                for n in R_LADDER] if risk else []
+
     return {
         "available": True,
         "direction": direction,
@@ -636,6 +659,7 @@ def build_plan(direction: str, block: dict | None, read: dict) -> dict:
         "risk_pct": risk / entry * 100 if entry else None,
         "reward_pct": (reward / entry * 100) if (reward and entry) else None,
         "rr": (reward / risk) if (reward and risk) else None,
+        "r_levels": r_levels,
         "block": block,
         "status": block["status"],
         "price_in_zone": in_zone,
@@ -747,10 +771,12 @@ def decide(higher: dict, four_hour: dict, entry_tf: dict | None = None,
 def analyse_coin(symbol: str, with_15m: bool = False) -> dict:
     """The whole top-down read for one coin, fetching what it needs.
 
-    API cost, which is the binding constraint on CoinGecko's free tier (~5 requests a
-    minute): TWO calls, or three with 15m. The 30-day hourly fetch serves BOTH the 4H
-    structure and the 1H entry read, because 1H is what it already is and 4H is that
-    resampled — paying for them separately would be waste.
+    API cost: ONE CoinGecko call for the daily/weekly trend, plus two Binance calls (three
+    with 15m) for the intraday candles. The split matters because CoinGecko's free tier is
+    the binding constraint at roughly five requests a minute, and Binance's public data
+    host is far more generous — so moving the intraday work there buys both better data
+    and more headroom. On a coin with no Binance spot pair this falls back to one extra
+    CoinGecko call, resampled, exactly as it worked before.
     """
     from agent.market_data import coin_intraday, coin_price_history
     from agent.structure import DAILY_SWING_PCT, WEEKLY_SWING_PCT, to_weekly
@@ -773,21 +799,49 @@ def analyse_coin(symbol: str, with_15m: bool = False) -> dict:
     daily_full["trend"] = daily_read.get("trend", "unclear") if daily_read.get("available") else "unclear"
     daily_full["event"] = daily_read.get("event") if daily_read.get("available") else None
 
-    # --- 4H and 1H from one hourly fetch.
-    hourly = coin_intraday(symbol, days=30)
-    if len(hourly) < 120:
-        return {**out, "available": False,
-                "reason": "CoinGecko returned too little intraday history to resample a 4H chart"}
-    four = read_timeframe(resample(hourly, HOURS_PER_4H), "4H")
-    one_hour = read_timeframe(resample(hourly, 1), "1H")
+    # --- 4H, 1H and 15m: real exchange candles where the pair is listed.
+    #
+    # Binance first, because it answers the three things a CoinGecko close series cannot:
+    # true highs and lows (so wicks and the Stochastic are honest), each bar's own volume
+    # (CoinGecko reports a rolling 24-hour total at every point), and real order flow from
+    # the taker-buy share. It also reaches back 66 days at 4H against CoinGecko's 30.
+    #
+    # Not every coin that trades perpetuals has a Binance spot pair, so the resampled
+    # CoinGecko path stays as the fallback rather than being deleted. Whichever one runs
+    # is recorded, because the page has to say which it is: the two differ in quality, and
+    # a chart that silently changes meaning is worse than one that admits what it is.
+    from agent.market_data import binance_klines
+
+    four_bars = binance_klines(symbol, "4h", BINANCE_4H_BARS)
+    hour_bars = binance_klines(symbol, "1h", BINANCE_1H_BARS) if four_bars else []
+    if len(four_bars) >= 60 and len(hour_bars) >= 60:
+        out["candle_source"] = "binance"
+        four = read_timeframe(four_bars, "4H")
+        one_hour = read_timeframe(hour_bars, "1H")
+    else:
+        out["candle_source"] = "coingecko"
+        hourly = coin_intraday(symbol, days=30)
+        if len(hourly) < 120:
+            return {**out, "available": False,
+                    "reason": "neither Binance nor CoinGecko returned enough intraday "
+                              "history to build a 4H chart"}
+        four = read_timeframe(resample(hourly, HOURS_PER_4H), "4H")
+        one_hour = read_timeframe(resample(hourly, 1), "1H")
 
     fifteen = None
     if with_15m:
         try:
-            five_min = coin_intraday(symbol, days=1)
-            if len(five_min) >= 60:
-                fifteen = read_timeframe(resample(five_min, FIVE_MIN_PER_15M), "15m")
+            if out["candle_source"] == "binance":
+                fine = binance_klines(symbol, "15m", BINANCE_15M_BARS)
+                if len(fine) >= 60:
+                    fifteen = read_timeframe(fine, "15m")
+            else:
+                five_min = coin_intraday(symbol, days=1)
+                if len(five_min) >= 60:
+                    fifteen = read_timeframe(resample(five_min, FIVE_MIN_PER_15M), "15m")
         except Exception:  # noqa: BLE001 - entry timing is a bonus, not the read
+            out["unavailable"].append("15m")
+        if fifteen is None and "15m" not in out["unavailable"]:
             out["unavailable"].append("15m")
 
     weekly_trend = (weekly_read.get("trend") if weekly_read.get("available") else None)

@@ -124,13 +124,33 @@ Stochastic and MACD. Deterministic — no LLM anywhere on this page.
   under a bearish weekly counts even if the daily has turned up).
 - MACD has a dead band (`MACD_FLAT_PCT = 0.1`% of price): live ARB's 1H histogram was
   0.03% of price — noise — and was casting a directional vote.
-- **API cost**: the ranking is 1 call; a full read is 2 more (3 with 15m), because the one
-  `days=30` hourly fetch serves BOTH the 4H structure and the 1H entry read. Runs behind a
-  button and caches 30 min, since the free tier allows ~5 calls/minute.
-- **Data limits**: no real OHLC on the free tier, so bars are resampled from closes and
-  have no wicks — every level needs a *close* beyond it, which is stricter than a candle
-  chart. CoinGecko's volume is a ROLLING 24h total, so it must never be summed across
-  buckets. 15m reaches back only 24h (`days=1` → 5-min points), so it is timing only.
+- **Intraday candles come from BINANCE, not CoinGecko** (`binance_klines` in
+  `market_data.py`, added 2026-12-17). Use `data-api.binance.vision`, Binance's public
+  market-data host: `api.binance.com` refuses the connection from the owner's network
+  (TCP-level, not an API block) — don't "fix" that by switching hosts back. No key, no
+  account, no new Python dependency. This is what makes three things possible that a
+  close-only series cannot do honestly: true highs and lows (so wicks and the Stochastic
+  are real), each bar's OWN volume, and genuine order flow. 400 bars at 4H is ~66 days
+  against CoinGecko's 30. A coin with no Binance spot pair falls back to the old resampled
+  path, and the page says which one it used — `candle_source` on the read.
+- **CVD is real, not a proxy.** A kline reports how much of its volume the aggressor
+  BOUGHT, so the rest was sold into the bid: `delta = 2 x taker_buy - volume`. Never infer
+  delta from whether a candle closed green — it would look identical, agree with price by
+  construction, and mean nothing. On the CoinGecko fallback the flow panel is simply
+  ABSENT, which is the honest answer. A test pins the case that separates them: a bar that
+  closes UP on negative delta.
+- **Bars carry the exchange's OPEN time** (its own convention, and what every candle chart
+  shows). Close-stamping was tried and reads worse exactly where it matters: the bar still
+  forming would be labelled four hours into the future. The unfinished bar is flagged
+  `closed: False` rather than being dropped — it holds the live price.
+- **API cost**: the ranking is 1 CoinGecko call and a full read is 1 more (daily/weekly
+  trend), plus 2-3 to Binance, whose limits are far more generous. Runs behind a button
+  and caches 30 min. CoinGecko's ~5 calls/minute is still the binding constraint, which is
+  most of why the intraday work moved off it.
+- **Remaining data limits**: the daily and weekly trend still come from CoinGecko closes,
+  so those two timeframes have no real wicks (the Setups page and the Structure page agree
+  because of it — don't move them without checking that). 15m on the fallback path reaches
+  back only 24h, so it is timing only.
 - **Validated against a real hand-drawn chart**: on the owner's ARB/USDT 4H setup the code
   independently found the same blue resistance line (0.1163 vs 0.1160 drawn) and the same
   take-profit support (0.0947 vs 0.0946 drawn).
@@ -178,6 +198,26 @@ Stochastic and MACD. Deterministic — no LLM anywhere on this page.
   no validated edge.)
 - **Don't dress up eval numbers.** The bundled dataset is small and easy; a 1.00 baseline
   is a *green baseline*, not proof of quality. Its value is regression detection.
+- **The trade plan also carries a 1R/2R/3R ladder**, and it is deliberately SECOND to the
+  structural target. The owner asked for a chart like a published setup card, which put
+  TP1/TP2/TP3 at risk multiples — that is why such cards always read a tidy 1:3. Leading
+  with the ladder would make every setup look like that and bury the finding that this one
+  pays 0.6. The headline reward:risk stays measured against the level. A test pins it.
+- **Position sizing** (`position_size` in `ui_common.py`) is the one number on the page
+  that depends on something only the owner knows, so it sits behind two inputs and defaults
+  to nothing clever: units = (equity x risk%) / distance-to-stop. It reports leverage
+  (notional ÷ equity) without opinion, and says plainly that a stop only caps the loss
+  while it actually fills at its price.
+- **Chart presentation rules** (from the setup-card mockup, 2026-12-17): only the plan's
+  own order block and target are drawn; entry/stop/target/R-ladder carry chips on the
+  price axis; the plan's bands project past the live candle into empty slots
+  (`_tv_future`, median gap so one missing bar can't stretch it); the panels share ONE
+  time axis, on the lowest; and the moving averages are named in a footer legend rather
+  than on the price scale, because a series `title` renders as its own axis chip and four
+  of them crowded out the three numbers a trade is placed on.
+- **Grade is a LETTER, never a score out of 100.** Conviction is the share of weighted
+  trend evidence agreeing across a handful of checks. "A+ (92/100)" is exactly the kind of
+  false precision this project refuses elsewhere.
 - Ask before adding dependencies beyond: langgraph, langchain-core,
   langchain-google-genai, httpx, feedparser, ddgs, pydantic(-settings), python-dotenv,
   streamlit (added for the UI), streamlit-lightweight-charts (owner approved 2026-12-17,

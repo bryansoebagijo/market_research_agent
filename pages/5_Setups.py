@@ -4,11 +4,16 @@ The page deliberately does TWO things in two stages, because CoinGecko's free ti
 about five requests a minute:
 
   1. The ranking table, which costs ONE request and loads immediately.
-  2. A full top-down read for ONE coin, which costs two more and runs behind a button.
+  2. A full top-down read for ONE coin, which runs behind a button.
 
-Scanning all five at once would cost eleven requests and take minutes, and would push the
-rest of the dashboard over the limit. One coin at a time is both faster to use and kinder
-to the budget.
+Scanning all five at once would take minutes and push the rest of the dashboard over the
+limit. One coin at a time is both faster to use and kinder to the budget.
+
+The intraday candles come from Binance's public market-data host rather than CoinGecko,
+which is what makes true wicks, per-bar volume and a real CVD panel possible at all — see
+`setups.analyse_coin`. Only the daily and weekly trend still costs a CoinGecko request, so
+the budget above is now mostly spent on the ranking table. A coin with no Binance spot
+pair falls back to the old resampled path and the page says so under the chart.
 """
 
 import pandas as pd
@@ -21,7 +26,9 @@ from ui_common import (
     money,
     pct,
     md_price,
+    position_size,
     price_level,
+    setup_grade,
     setup_tv_chart,
 )
 
@@ -38,6 +45,28 @@ st.caption(
 LONG, SHORT, FLAT = "#2e9e5b", "#d1495b", "#8a8f98"
 DIRECTION_COLOUR = {"long": LONG, "short": SHORT, "none": FLAT}
 TREND_ICONS = {"bullish": "🟢", "bearish": "🔴", "ranging": "🟡", "unclear": "⚪"}
+# Defaults for the position-size box. Both are the trader's own numbers and neither is a
+# recommendation: 1% is simply the most common answer to "how much per trade", and the
+# page shows what that implies rather than deciding it.
+DEFAULT_EQUITY, DEFAULT_RISK_PCT = 1000.0, 1.0
+
+CARD_CSS = """
+<style>
+.setup-card {
+  border: 1px solid rgba(138,143,152,.28); border-radius: 10px;
+  padding: .85rem 1.1rem; margin-bottom: .4rem;
+  background: rgba(138,143,152,.06);
+}
+.setup-card .row1 { display:flex; align-items:baseline; gap:.6rem; flex-wrap:wrap; }
+.setup-card .sym  { font-size:1.45rem; font-weight:700; letter-spacing:.02em; }
+.setup-card .tf   { color:#8a8f98; font-size:.95rem; }
+.setup-card .pill { margin-left:auto; border-radius:999px; padding:.2rem .8rem;
+                    font-weight:700; font-size:.92rem; letter-spacing:.04em; }
+.setup-card .row2 { color:#aeb4bd; font-size:.86rem; margin-top:.35rem; }
+.setup-card .row2 b { color:#d7dbe0; font-weight:600; }
+</style>
+"""
+
 STATUS_NOTES = {
     "active": "price is inside the zone now",
     "fresh": "untested since it formed",
@@ -106,9 +135,10 @@ if st.button(f"Analyse {choice}", type="primary"):
 target = st.session_state.get("setup_symbol")
 if not target:
     st.info(
-        "Pick a coin and press Analyse. It needs two CoinGecko calls (three with 15m), "
-        "and the free tier allows about five a minute, so it runs on demand rather than "
-        "on page load — then caches for half an hour."
+        "Pick a coin and press Analyse. It needs one CoinGecko call for the daily and "
+        "weekly trend — the free tier allows about five a minute — plus two or three to "
+        "Binance for the candles, so it runs on demand rather than on page load, then "
+        "caches for half an hour."
     )
     st.stop()
 
@@ -131,15 +161,34 @@ direction = data["direction"]
 colour = DIRECTION_COLOUR[direction]
 label = {"long": "LONG", "short": "SHORT", "none": "NO SETUP"}[direction]
 
-head, meter = st.columns([3, 1])
-head.markdown(
-    f"## <span style='color:{colour}'>{label}</span> · {data['symbol']} "
-    f"<span style='color:#8a8f98;font-size:0.6em'>{price_level(data['price'])}</span>",
-    unsafe_allow_html=True,
-)
-if direction != "none":
-    meter.metric("Conviction", f"{data['conviction'] * 100:.0f}%")
-    meter.caption(f"timing: {data['timing']}")
+plan = data["plan"]
+exchange = data.get("candle_source") == "binance"
+
+# The header strip: what it is, which way, and how much is behind it — the things worth
+# reading before anything else on the page.
+bits = [f"Grade <b>{setup_grade(data['conviction'])}</b> "
+        f"({data['conviction'] * 100:.0f}% conviction)",
+        f"timing <b>{data['timing']}</b>",
+        f"ribbon <b>{data['four_hour']['ribbon']}</b>"]
+if plan.get("available"):
+    blk = plan["block"]
+    bits.insert(0, f"<b>{blk['kind'].title()} order block</b> · {blk['status']}")
+    bits.insert(1, "entry <b>at market</b>" if plan["entry_basis"] == "market"
+                   else "entry <b>at the near edge</b>")
+pill = (f"<span class='pill' style='background:{colour}22;color:{colour};"
+        f"border:1px solid {colour}66'>{label}"
+        + (f" · {plan['rr']:.2f}R" if plan.get("rr") else "") + "</span>")
+
+st.markdown(CARD_CSS + f"""
+<div class="setup-card">
+  <div class="row1">
+    <span class="sym">{data['symbol']}USDT</span>
+    <span class="tf">· 4H · {price_level(data['price'])}</span>
+    {pill}
+  </div>
+  <div class="row2">{" · ".join(bits)}</div>
+</div>
+""", unsafe_allow_html=True)
 
 st.markdown(f"**{data['summary']}**")
 
@@ -158,7 +207,6 @@ if data["timing"] == "stretched":
 
 # ---------------------------------------------------------------- the plan
 
-plan = data["plan"]
 st.markdown("### The plan")
 if not plan.get("available"):
     st.info(plan.get("reason", "No plan."))
@@ -211,6 +259,53 @@ else:
             "already played out — it is context for where price came from, not an entry."
         )
 
+    # --- scaling markers, kept firmly second to the structural target -----------
+    if plan.get("r_levels"):
+        ladder = " · ".join(f"**{s['n']}R** {md_price(s['price'])}"
+                            for s in plan["r_levels"])
+        st.markdown(f"Scaling markers — {ladder}")
+        st.caption(
+            "Multiples of the distance to the stop, nothing more: 2R is simply twice "
+            "what you are risking. The chart may have no level at any of them, which is "
+            "why the reward:risk above is still measured against the structural target "
+            "rather than against whichever of these would make the ratio look best."
+        )
+
+    # --- what that is worth in units, given the trader's own numbers ------------
+    with st.expander("Position size"):
+        size_cols = st.columns(2)
+        equity = size_cols[0].number_input(
+            "Account size (USD)", min_value=0.0, value=DEFAULT_EQUITY, step=100.0,
+            key="setup-equity",
+        )
+        risk_pct = size_cols[1].number_input(
+            "Risk per trade (%)", min_value=0.0, max_value=100.0,
+            value=DEFAULT_RISK_PCT, step=0.25, key="setup-risk",
+        )
+        sized = position_size(equity, risk_pct, plan["entry"], plan["stop"])
+        if not sized:
+            st.caption("Enter an account size and a risk percentage to size this.")
+        else:
+            out = st.columns(3)
+            out[0].metric("Units", f"{sized['qty']:,.4g} {data['symbol']}")
+            out[0].caption(f"risk {money(sized['risk_usd'])} if the stop is hit")
+            out[1].metric("Notional", money(sized["notional"]))
+            out[1].caption("units × entry")
+            out[2].metric("Leverage", f"{sized['leverage']:.2f}×")
+            out[2].caption("notional ÷ account")
+            if sized["leverage"] > 1:
+                st.caption(
+                    f"The position is {sized['leverage']:.1f}× the account, so it needs "
+                    "margin. That is a consequence of a stop this tight, not a "
+                    "recommendation — the risk in dollars is still "
+                    f"{money(sized['risk_usd'])}, but only while the stop actually fills "
+                    "at its price, which in a gap it will not."
+                )
+            st.caption(
+                "Sized so that being stopped out costs exactly the percentage above. "
+                "Fees, funding and slippage are not in it."
+            )
+
 
 # ---------------------------------------------------------------- the chart
 
@@ -219,20 +314,38 @@ four = data["four_hour"]
 if setup_tv_chart(four, plan, key=f"setup-chart-{data['symbol']}"):
     st.caption(
         "4H candles with **only this trade** drawn on them: its reward and risk as the "
-        "green and red bands, the one order block the entry and stop come from, the one "
-        "level it targets, and the EMA 13 / 21 / 100 + SMA 50 ribbon. Every other block "
-        "and level is context, not this setup, and lives in the panel below instead. "
-        "**Drag to pan, scroll to zoom** — the two panels move together. "
-        "Two honest departures from an exchange chart. Candles are resampled from a "
-        "**close-only** series — a bar's open is the first close inside it and its wicks "
-        "reach only as far as the closes did, so real wicks are longer and every level "
-        "here needs a *close* beyond it rather than a touch. And the volume panel is a "
-        "**line, not bars**, because CoinGecko reports a rolling 24-hour total rather "
-        "than each bar's own volume (measured: BTC's hourly readings sit at ~\\$33B "
-        "against a ~\\$30B headline) — drawing that as volume bars would look right "
-        "and mean "
-        "something else entirely."
+        "green and red bands, the one order block the entry and stop come from, the "
+        "level it targets, the 1R/2R/3R scaling markers dashed, and the EMA 13 / 21 / "
+        "100 + SMA 50 ribbon. Entry, stop and target carry their price on the axis. "
+        "Every other block and level is context, not this setup, and lives in the panel "
+        "below instead. **Drag to pan, scroll to zoom** — the panels move together."
     )
+    if exchange:
+        st.caption(
+            "Real exchange candles: true highs and lows, each bar's own volume along the "
+            "bottom, and a **CVD** panel built from genuine order flow — a candle reports "
+            "how much of its volume the aggressor bought, so the rest was sold into the "
+            "bid, and the difference is the delta. CVD is cumulated from the left edge of "
+            "this chart, not from the start of time, so read the slope rather than the "
+            "level. It can diverge from price, and when it does that is worth more than "
+            "the number itself: price making a new high while CVD does not means the "
+            "buying is not behind the move."
+        )
+    else:
+        st.caption(
+            f"⚠️ {data['symbol']} has no Binance spot pair, so this falls back to "
+            "CoinGecko. Two honest departures from an exchange chart follow. Candles are "
+            "resampled from a **close-only** series — a bar's open is the first close "
+            "inside it and its wicks reach only as far as the closes did, so real wicks "
+            "are longer and every level here needs a *close* beyond it rather than a "
+            "touch. And the volume panel is a **line, not bars**, because CoinGecko "
+            "reports a rolling 24-hour total rather than each bar's own volume "
+            "(measured: BTC's hourly readings sit at ~\\$33B against a ~\\$30B "
+            "headline) — drawing that as volume bars would look right and mean something "
+            "else entirely. There is no CVD panel either: order flow cannot be inferred "
+            "from closes, and a line that guessed from candle direction would look "
+            "identical and mean nothing."
+        )
 
 
 # ---------------------------------------------------------------- timeframes
@@ -271,7 +384,7 @@ with cols[2]:
 if fifteen:
     with cols[3]:
         st.markdown(timeframe_row("15m", fifteen["trend"], fifteen["event"]))
-        st.caption("24h of history only")
+        st.caption("entry timing only" if exchange else "24h of history only")
 
 
 # ---------------------------------------------------------------- detail

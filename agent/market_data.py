@@ -724,6 +724,86 @@ def coin_intraday(symbol: str, days: int = 30) -> list[dict]:
     ]
 
 
+# ---------------------------------------------------------------- exchange candles
+
+# Binance's main API host, api.binance.com, refuses the connection from here (the
+# connection is reset at TCP level, not blocked by the API), so this uses the public
+# market-data domain Binance publishes for exactly this purpose. Same routes, same
+# payloads, no key, no account.
+BINANCE_BASE = "https://data-api.binance.vision"
+
+# How many bars one request may ask for. 1000 at 4H is about 166 days, five times the
+# 30-day window CoinGecko's free tier allows.
+BINANCE_MAX_BARS = 1000
+
+
+def binance_klines(symbol: str, interval: str = "4h", limit: int = 400) -> list[dict]:
+    """Real exchange candles for one coin, oldest first — or [] if the pair isn't there.
+
+    This is the only source in the project with TRUE candle data, and that matters for
+    three things the close-only CoinGecko series cannot do honestly:
+
+      * highs and lows are the real extremes, so wicks reach where price reached, rather
+        than only as far as the closes inside the bucket did;
+      * volume is the volume traded in THAT bar, not CoinGecko's rolling 24-hour total
+        repeated at every point (which is why that one can never be summed);
+      * `delta` is real order-flow. A kline reports how much of its volume was bought by
+        the aggressor — the taker lifting the offer — so the rest was sold into the bid.
+        delta = taker_buy - (volume - taker_buy). Cumulated across bars that is CVD, the
+        genuine article and not a proxy inferred from whether the candle closed up.
+
+    Returns [] rather than raising when the pair is not listed (Binance answers 400
+    "Invalid symbol") or the host cannot be reached, so every caller can fall back to the
+    CoinGecko path instead of losing the read.
+    """
+    pair = f"{symbol.upper().strip()}USDT"
+    try:
+        r = httpx.get(f"{BINANCE_BASE}/api/v3/klines", timeout=25, headers=HEADERS,
+                      params={"symbol": pair, "interval": interval,
+                              "limit": min(int(limit), BINANCE_MAX_BARS)})
+        if r.status_code != 200:      # 400 = not listed; anything else is a bad day
+            return []
+        rows = r.json()
+    except Exception:                 # noqa: BLE001 - a missing chart must never be fatal
+        return []
+    if not isinstance(rows, list):
+        return []
+
+    bars = []
+    now_ms = int(time.time() * 1000)
+    for k in rows:
+        try:
+            volume, taker_buy = float(k[5]), float(k[9])
+            # Stamped with the time the bar OPENED, which is the exchange's own
+            # convention and the one every candle chart shows. Close-stamping was the
+            # alternative, and it reads worse where it matters most: the bar still
+            # forming would be labelled four hours into the future.
+            bars.append({
+                "time": datetime.fromtimestamp(int(k[0]) / 1000, timezone.utc)
+                                .strftime("%Y-%m-%d %H:%M"),
+                "open": float(k[1]), "high": float(k[2]),
+                "low": float(k[3]), "close": float(k[4]),
+                "volume": volume,
+                "trades": int(k[8]),
+                "taker_buy": taker_buy,
+                # Real order flow: the share of volume that was bought by the aggressor,
+                # minus the share sold into the bid.
+                "delta": 2 * taker_buy - volume,
+                # The newest bar is normally still being traded. Its high, low, close,
+                # volume and delta are all partial, so anything that treats a bar as a
+                # finished fact — a swing high, a volume comparison — should know.
+                "closed": int(k[6]) < now_ms,
+            })
+        except (TypeError, ValueError, IndexError):
+            continue                  # one malformed bar is not worth losing the series
+    return bars
+
+
+def binance_has_pair(symbol: str) -> bool:
+    """Whether SYMBOLUSDT trades on Binance, for deciding which source a page uses."""
+    return bool(binance_klines(symbol, interval="1d", limit=1))
+
+
 def current_metrics(symbol: str) -> dict:
     """Current values for every metric a thesis trigger can reference.
 

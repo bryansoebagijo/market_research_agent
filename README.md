@@ -162,6 +162,14 @@ Stochastic now act only as brakes: they can argue against entering where the tre
 points, never for the other side. Oversold doesn't make a long; it makes a short worth
 waiting on, and the page says so in as many words.
 
+The chart is TradingView's own library, and its candles come from Binance's public market
+data rather than CoinGecko — which is what makes the **CVD panel** honest. A candle there
+reports how much of its volume the aggressor *bought*, so the rest was sold into the bid,
+and the difference is real order flow. The tempting shortcut is to infer delta from
+whether the candle closed green; that produces a line which looks identical, agrees with
+price by construction, and tells you nothing. On a coin with no Binance pair the page
+falls back to close-only data and drops the panel entirely rather than drawing a guess.
+
 ### US Stocks — the quarterly trend, not one quarter
 Twelve quarters of revenue, profit and margins from the income statements. The trend is
 the point: NVDA's revenue more than doubled year-on-year **while** margins expanded,
@@ -195,6 +203,8 @@ assigned a fake threshold.
 - **Gemini** (`gemini-3.5-flash-lite`) — the reasoning model (free tier; ~3–4 calls/run)
 - **Tools** (all keyless or free):
   - **CoinGecko** — crypto price + **computed RSI(14) / EMA13 / EMA21** momentum
+  - **Binance public market data** — real 4H/1H OHLCV and taker-side volume for the
+    Setups chart, so wicks, per-bar volume and CVD are measured rather than approximated
   - **Twelve Data** — US-stock price + computed technicals *(free key)*
   - **Alpha Vantage** — stock fundamentals (P/E, PEG, margins, ROE) **and quarterly
     results** — EPS vs estimates over the last four quarters, revenue YoY growth, gross

@@ -1294,6 +1294,30 @@ def _tv_price_format(price: float) -> dict:
         precision = 8
     return {"type": "price", "precision": precision, "minMove": 10 ** -precision}
 
+# How many empty slots to leave to the right of the last candle. The plan's bands run
+# into them, the way a position tool on an exchange chart projects forward rather than
+# stopping dead at the live bar.
+FORWARD_SLOTS = 16
+
+R_LADDER_COLOUR = "#4caf7d"
+ENTRY_COLOUR = "#e0a63c"
+DELTA_UP, DELTA_DOWN, CVD_COLOUR = "#26a69a", "#ef5350", "#29b6f6"
+
+
+def _tv_future(times: list[int], slots: int = FORWARD_SLOTS) -> list[int]:
+    """Timestamps continuing the series' own cadence past its last bar.
+
+    lightweight-charts will happily plot a future time, but only if something is there:
+    a band that stops at the live candle looks like it expired. The step is the median
+    gap rather than the last one, so a single missing bar in the feed can't stretch the
+    projection out to nonsense.
+    """
+    if len(times) < 3:
+        return []
+    gaps = sorted(b - a for a, b in zip(times, times[1:]))
+    step = gaps[len(gaps) // 2]
+    return [times[-1] + step * (i + 1) for i in range(slots)] if step > 0 else []
+
 
 def _tv_band(times, bottom: float, top: float, fill: str, alpha: float = 0.16,
              price_format: dict | None = None):
@@ -1301,20 +1325,22 @@ def _tv_band(times, bottom: float, top: float, fill: str, alpha: float = 0.16,
 
     lightweight-charts has no rectangle. A BASELINE series fills the space between its
     own values and a base price, so a flat line at the band's top with the base set to
-    its bottom paints exactly the band and nothing else. The bottom half is made fully
-    transparent so only the span between the two prices is shaded.
+    its bottom paints exactly the band and nothing else.
     """
     return {
         "type": "Baseline",
         "data": [{"time": t, "value": top} for t in times],
         "options": {
             "baseValue": {"type": "price", "price": bottom},
-            "topFillColor1": _rgba(fill, alpha), "topFillColor2": _rgba(fill, alpha),
+            "topFillColor1": _rgba(fill, alpha),
+            "topFillColor2": _rgba(fill, alpha),
             "topLineColor": _rgba(fill, 0.55),
-            "bottomFillColor1": "rgba(0,0,0,0)", "bottomFillColor2": "rgba(0,0,0,0)",
+            "bottomFillColor1": "rgba(0,0,0,0)",
+            "bottomFillColor2": "rgba(0,0,0,0)",
             "bottomLineColor": "rgba(0,0,0,0)",
             "lineWidth": 1,
-            "priceLineVisible": False, "lastValueVisible": False,
+            "priceLineVisible": False,
+            "lastValueVisible": False,
             "crosshairMarkerVisible": False,
             **({"priceFormat": price_format} if price_format else {}),
         },
@@ -1322,19 +1348,101 @@ def _tv_band(times, bottom: float, top: float, fill: str, alpha: float = 0.16,
 
 
 def _tv_line(times, value: float, colour: str, title: str, dashed: bool = False,
-             price_format: dict | None = None):
+             price_format: dict | None = None, width: int = 1, tag: bool = False):
     """A flat horizontal line at one price, for a level the plan uses.
 
     The component does not expose createPriceLine, so a level is drawn as a Line series
-    holding a constant value across the series' own timestamps.
+    holding a constant value across the series' own timestamps. `tag` turns on the
+    coloured chip on the price axis — the same thing an exchange chart puts there for an
+    order's entry, stop and target.
     """
     return {
         "type": "Line",
         "data": [{"time": t, "value": value} for t in times],
-        "options": {"color": colour, "lineWidth": 2, "lineStyle": 2 if dashed else 0,
-                    "title": title, "priceLineVisible": False, "lastValueVisible": True,
-                    "crosshairMarkerVisible": False,
-                    **({"priceFormat": price_format} if price_format else {})},
+        "options": {
+            "color": colour, "lineWidth": width, "title": title,
+            "lineStyle": 2 if dashed else 0,
+            "priceLineVisible": False,
+            "lastValueVisible": tag,
+            "crosshairMarkerVisible": False,
+            **({"priceFormat": price_format} if price_format else {}),
+        },
+    }
+
+
+def position_size(equity: float, risk_pct: float, entry: float, stop: float) -> dict | None:
+    """How much to buy so that being stopped out costs exactly `risk_pct` of the account.
+
+    The one piece of arithmetic on this page that depends on something only the trader
+    knows. `leverage` is notional over equity: above 1 the position is bigger than the
+    account, which is a margin decision and not one this page is making for anybody.
+    """
+    per_unit = abs((entry or 0) - (stop or 0))
+    if not equity or not risk_pct or not entry or per_unit <= 0:
+        return None
+    risk_usd = equity * risk_pct / 100
+    qty = risk_usd / per_unit
+    notional = qty * entry
+    return {"qty": qty, "notional": notional, "risk_usd": risk_usd,
+            "leverage": notional / equity}
+
+
+def setup_grade(conviction: float) -> str:
+    """A letter for the conviction share, so the headline reads at a glance.
+
+    Deliberately a letter and not a score out of 100: conviction is the share of weighted
+    trend evidence agreeing, across a handful of checks, and "A+ (92/100)" would dress
+    that up as a precision it does not have.
+    """
+    for floor, grade in ((0.80, "A"), (0.65, "B+"), (0.50, "B"), (0.35, "C"), (0.0, "D")):
+        if conviction >= floor:
+            return grade
+    return "D"
+
+
+def _cvd_panel(times, bars, base_chart, height=120):
+    """Delta bars and cumulative delta, from real taker-side volume.
+
+    Only built when the bars carry `delta`, which means they came from the exchange feed.
+    A kline reports how much of its volume the aggressor BOUGHT, so the rest was sold into
+    the bid, and the difference is genuine order flow. There is no honest way to infer it
+    from a close-only series — guessing from whether the candle closed green would look
+    identical and mean nothing — so on the CoinGecko fallback this panel is simply absent.
+
+    The cumulation starts at the left edge of what is charted, not at the start of time,
+    which is how a visible-range CVD behaves on an exchange chart.
+    """
+    deltas = [(t, b.get("delta")) for t, b in zip(times, bars) if b.get("delta") is not None]
+    if len(deltas) < 10:
+        return None
+
+    running, cvd = 0.0, []
+    for t, d in deltas:
+        running += d
+        cvd.append({"time": t, "value": running})
+
+    return {
+        "chart": dict(base_chart, height=height,
+                      rightPriceScale={"borderColor": _rgba(TV_GRID, 0.35),
+                                       "scaleMargins": {"top": 0.1, "bottom": 0.1}}),
+        "series": [
+            {   # the per-bar flow, sitting along the bottom
+                "type": "Histogram",
+                "data": [{"time": t, "value": d,
+                          "color": _rgba(DELTA_UP if d >= 0 else DELTA_DOWN, 0.55)}
+                         for t, d in deltas],
+                "options": {"priceScaleId": "delta", "priceLineVisible": False,
+                            "lastValueVisible": False, "title": "delta"},
+                "priceScale": {"scaleMargins": {"top": 0.55, "bottom": 0.0}},
+            },
+            {   # and the running total across them
+                "type": "Line",
+                "data": cvd,
+                "options": {"color": CVD_COLOUR, "lineWidth": 2, "title": "CVD",
+                            "priceLineVisible": False, "lastValueVisible": True,
+                            "crosshairMarkerVisible": True},
+            },
+        ],
     }
 
 
@@ -1348,14 +1456,11 @@ def setup_tv_chart(read: dict, plan: dict, key: str, height: int = 460):
     This library calls fitContent() on load, so it simply opens on the data.
 
     Drawn back to front, since lightweight-charts paints in the order series are added:
-    the plan's reward and risk bands, the one order block the plan uses, the one level it
-    targets, the moving-average ribbon, then the candles on top. Volume rides in a second
-    chart; passing two charts makes the component subscribe one time scale to the other,
-    so panning either moves both.
-
-    The honest limits are unchanged and still stated beside the chart: the candles are
-    resampled from closes, so wicks reach only as far as the closes did, and the volume
-    figure is CoinGecko's rolling 24-hour total rather than each bar's own.
+    the plan's reward and risk bands, the one order block the plan uses, the levels it
+    trades against, the moving-average ribbon, then the candles on top. Volume rides as an
+    overlay along the bottom of the price panel, and real order flow — where the feed
+    carries it — gets a panel of its own. Passing several charts makes the component
+    subscribe their time scales to each other, so panning any one moves them all.
     """
     import streamlit_lightweight_charts as slc
 
@@ -1366,32 +1471,54 @@ def setup_tv_chart(read: dict, plan: dict, key: str, height: int = 460):
         return False
 
     times = [_tv_seconds(b["time"]) for b in bars]
+    # The plan's levels carry on past the live candle; the candles themselves do not.
+    span = times + _tv_future(times)
     pf = _tv_price_format(float(read.get("price") or bars[-1]["close"]))
     series = []
+    markers = []
 
     # --- the trade, as the two bands a position tool draws ----------------------
     if plan.get("available"):
         entry, stop = plan["entry"], plan["stop"]
         if plan.get("target"):
-            series.append(_tv_band(times, min(entry, plan["target"]),
+            series.append(_tv_band(span, min(entry, plan["target"]),
                                    max(entry, plan["target"]),
                                    PLAN_COLOURS["target → entry"], price_format=pf))
-        series.append(_tv_band(times, min(entry, stop), max(entry, stop),
+        series.append(_tv_band(span, min(entry, stop), max(entry, stop),
                                PLAN_COLOURS["entry → stop"], price_format=pf))
 
         # --- the one order block the entry and stop come from -------------------
         block = plan.get("block")
         if block:
-            series.append(_tv_band(
-                times, block["bottom"], block["top"],
-                ZONE_COLOURS["sell block" if block["kind"] == "sell" else "buy block"],
-                alpha=0.20, price_format=pf))
+            zone = ZONE_COLOURS["sell block" if block["kind"] == "sell" else "buy block"]
+            series.append(_tv_band(span, block["bottom"], block["top"], zone,
+                                   alpha=0.20, price_format=pf))
+            # Pin the zone's name to the bar that formed it, where that bar is still on
+            # screen — the chart is trimmed to its last stretch, so an old block's bar
+            # may well have scrolled off even though the zone itself still matters.
+            anchor = _tv_seconds(block["time"]) if block.get("time") else None
+            if anchor in times:
+                markers.append({
+                    "time": anchor,
+                    "position": "aboveBar" if block["kind"] == "sell" else "belowBar",
+                    "color": zone, "shape": "square",
+                    "text": f"{block['kind'].title()} OB · {block['status']}",
+                })
 
-        # --- the one level it targets -------------------------------------------
+        # --- the levels it trades against, each with its chip on the price axis --
         if plan.get("target"):
             kind = "support" if plan["direction"] == "short" else "resistance"
-            series.append(_tv_line(times, plan["target"], LEVEL_COLOURS[kind],
-                                   f"target · {kind}", dashed=True, price_format=pf))
+            series.append(_tv_line(span, plan["target"], LEVEL_COLOURS[kind],
+                                   f"target · {kind}", price_format=pf, width=2, tag=True))
+        # Scaling markers at whole multiples of the risk. Thinner and dashed, because
+        # they are arithmetic off the stop rather than levels the chart has reacted to.
+        for step in plan.get("r_levels") or []:
+            series.append(_tv_line(span, step["price"], R_LADDER_COLOUR,
+                                   f"{step['n']}R", dashed=True, price_format=pf, tag=True))
+        series.append(_tv_line(span, stop, PLAN_COLOURS["entry → stop"], "stop",
+                               price_format=pf, width=2, tag=True))
+        series.append(_tv_line(span, entry, ENTRY_COLOUR, "entry",
+                               price_format=pf, width=2, tag=True))
 
     # --- the moving-average ribbon ------------------------------------------------
     for field, label in MA_KEYS:
@@ -1400,13 +1527,17 @@ def setup_tv_chart(read: dict, plan: dict, key: str, height: int = 460):
         if points:
             series.append({
                 "type": "Line", "data": points,
-                "options": {"color": MA_COLOURS[label], "lineWidth": 1, "title": label,
+                # No `title`: lightweight-charts renders a series title as its own chip
+                # on the price axis, and four of them crowd out the chips that matter —
+                # the entry, the stop and the target. The ribbon is named in the legend
+                # under the chart instead, where it costs nothing.
+                "options": {"color": MA_COLOURS[label], "lineWidth": 1,
                             "priceLineVisible": False, "lastValueVisible": False,
                             "crosshairMarkerVisible": False, "priceFormat": pf},
             })
 
     # --- the candles ---------------------------------------------------------------
-    series.append({
+    candles = {
         "type": "Candlestick",
         "data": [{"time": t, "open": b["open"], "high": b["high"],
                   "low": b["low"], "close": b["close"]} for t, b in zip(times, bars)],
@@ -1414,14 +1545,40 @@ def setup_tv_chart(read: dict, plan: dict, key: str, height: int = 460):
                     "borderUpColor": TV_UP, "borderDownColor": TV_DOWN,
                     "wickUpColor": TV_UP, "wickDownColor": TV_DOWN,
                     "priceFormat": pf},
-    })
+    }
+    if markers:
+        candles["markers"] = markers
+    series.append(candles)
+
+    # --- volume, along the bottom of the price panel --------------------------------
+    # Only as bars where the figure is each bar's OWN volume. CoinGecko reports a rolling
+    # 24-hour total at every point, and drawn as bars that would look like volume and mean
+    # something else entirely, so that series stays a line in its own panel below.
+    own_volume = all(b.get("delta") is not None for b in bars)
+    volumes = [(t, b.get("volume"), b["close"] >= b["open"])
+               for t, b in zip(times, bars) if b.get("volume") is not None]
+    if own_volume and volumes:
+        series.append({
+            "type": "Histogram",
+            "data": [{"time": t, "value": v,
+                      "color": _rgba(TV_UP if up else TV_DOWN, 0.35)}
+                     for t, v, up in volumes],
+            "options": {"priceFormat": {"type": "volume"}, "priceScaleId": "vol",
+                        "priceLineVisible": False, "lastValueVisible": False,
+                        "title": "volume"},
+            "priceScale": {"scaleMargins": {"top": 0.82, "bottom": 0.0}},
+        })
 
     base_chart = {
         "layout": {"background": {"type": "solid", "color": "rgba(0,0,0,0)"},
                    "textColor": "#d0d4dc", "fontSize": 11},
         "grid": {"vertLines": {"color": _rgba(TV_GRID, 0.10)},
                  "horzLines": {"color": _rgba(TV_GRID, 0.10)}},
-        "rightPriceScale": {"borderColor": _rgba(TV_GRID, 0.35)},
+        # Default margins leave a fifth of the panel empty above the highest candle. The
+        # bottom one is kept wide on purpose: that band is where the volume overlay sits,
+        # and candles running down into it is exactly the clutter this page is reducing.
+        "rightPriceScale": {"borderColor": _rgba(TV_GRID, 0.35),
+                            "scaleMargins": {"top": 0.06, "bottom": 0.20}},
         "timeScale": {"borderColor": _rgba(TV_GRID, 0.35),
                       "timeVisible": True, "secondsVisible": False},
         "crosshair": {"mode": 0},
@@ -1435,15 +1592,17 @@ def setup_tv_chart(read: dict, plan: dict, key: str, height: int = 460):
 
     charts = [{"chart": dict(base_chart, height=height), "series": series}]
 
-    volumes = [b.get("volume") for b in bars]
-    if any(v is not None for v in volumes):
+    flow = _cvd_panel(times, bars, base_chart)
+    if flow:
+        charts.append(flow)
+    elif any(b.get("volume") is not None for b in bars):
+        # The fallback feed's rolling-24h figure, drawn as what it is.
         charts.append({
-            "chart": dict(base_chart, height=110,
-                          rightPriceScale={"borderColor": _rgba(TV_GRID, 0.35)}),
+            "chart": dict(base_chart, height=110),
             "series": [{
                 "type": "Area",
-                "data": [{"time": t, "value": v}
-                         for t, v in zip(times, volumes) if v is not None],
+                "data": [{"time": t, "value": b["volume"]}
+                         for t, b in zip(times, bars) if b.get("volume") is not None],
                 "options": {"priceFormat": {"type": "volume"},
                             "lineColor": "#4c78a8", "lineWidth": 1,
                             "topColor": _rgba("#4c78a8", 0.35),
@@ -1453,5 +1612,39 @@ def setup_tv_chart(read: dict, plan: dict, key: str, height: int = 460):
             }],
         })
 
+    # The panels share one time axis, drawn under the lowest of them. Every panel drawing
+    # its own stacks duplicate date rows between charts that are already locked together.
+    for chart in charts[:-1]:
+        chart["chart"] = dict(chart["chart"],
+                              timeScale=dict(base_chart["timeScale"], visible=False))
+
     slc.renderLightweightCharts(charts, key=key)
+    _ma_legend(bars[-1], pf)
     return True
+
+
+def _ma_legend(last_bar: dict, price_format: dict) -> None:
+    """The ribbon named under the chart, with each line's current value.
+
+    This is where the moving averages go now that they are off the price axis: the same
+    information, in the one place on an exchange chart where a legend belongs, and it
+    leaves the axis for the three numbers a trade is actually placed on.
+    """
+    import streamlit as st
+
+    dots = []
+    for field, label in MA_KEYS:
+        value = last_bar.get(field)
+        if value is None:
+            continue
+        shown = f"{value:,.{price_format['precision']}f}"
+        dots.append(
+            f"<span style='white-space:nowrap'>"
+            f"<span style='color:{MA_COLOURS[label]}'>●</span> {label} {shown}</span>"
+        )
+    if dots:
+        st.markdown(
+            "<div style='color:#8a8f98;font-size:.78rem;display:flex;gap:1.1rem;"
+            f"flex-wrap:wrap;margin-top:-.4rem'>{''.join(dots)}</div>",
+            unsafe_allow_html=True,
+        )
