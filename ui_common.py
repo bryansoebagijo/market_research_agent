@@ -59,6 +59,16 @@ def cached_etf_flows(asset: str, days: int = 90):
     return md.etf_flows(asset, days)
 
 
+# A full top-down read costs two CoinGecko calls (three with 15m) against a tier that
+# allows about five a minute, so it is cached for half an hour and only ever runs behind
+# an explicit button.
+@st.cache_data(ttl=1800, show_spinner=False)
+def cached_setup(symbol: str, with_15m: bool = False):
+    from agent.setups import analyse_coin
+
+    return analyse_coin(symbol, with_15m=with_15m)
+
+
 @st.cache_data(ttl=TTL_RANKINGS, show_spinner=False)
 def cached_trending_coins(limit: int = 7):
     return md.trending_coins(limit)
@@ -872,6 +882,30 @@ def money(value, decimals: int = 2) -> str:
         if n >= cutoff:
             return f"{sign}${n / cutoff:.2f}{suffix}"
     return f"{sign}${n:,.{decimals}f}"
+
+
+def price_level(value) -> str:
+    """A price with enough decimals to tell two nearby levels apart.
+
+    `money` rounds to cents, which is right for market caps and flows and useless for
+    levels: ARB's support at 0.0947 and its next one at 0.0958 both come out as "$0.10",
+    so a plan built on them reads as if entry, stop and target were the same number.
+    Decimals scale with the size of the number instead.
+    """
+    try:
+        n = float(value)
+    except (TypeError, ValueError):
+        return "—"
+    sign, n = ("-", -n) if n < 0 else ("", n)
+    if n >= 1000:
+        return f"{sign}${n:,.0f}"
+    if n >= 1:
+        return f"{sign}${n:,.2f}"
+    if n >= 0.01:
+        return f"{sign}${n:.4f}"
+    if n > 0:
+        return f"{sign}${n:.8f}".rstrip("0").rstrip(".")
+    return "$0"
 
 
 def pct(value) -> str:

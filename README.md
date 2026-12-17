@@ -138,6 +138,30 @@ never a bare number. Note what it declines to conclude even in its own favour: o
 of history is a single regime, so even a positive result would need data across several
 regimes before anyone should believe it. Run it with `python -m eval.total3_forecast`.
 
+### Setups — levels off the chart, not multiples off a formula
+A 4H trade-setup reader for the five coins carrying the most derivatives open interest,
+worked top-down: trend on the weekly and daily, structure and **order blocks** on the 4H,
+entry timing below that.
+
+Two decisions carry this page. The first is that it ranks by **open interest rather than
+volume** — a volume ranking is topped by stablecoins (USDT alone trades more than
+Bitcoin), and *"should I long or short a dollar peg?"* is not a question. The second is
+that every number in the plan is a **place on the chart**: entry is an order block, the
+stop is just past its far edge, the target is the next structural level. Nothing is an ATR
+multiple or a fixed reward:risk, so there is almost nothing left to quietly tune. When
+there is no level to aim at, it says so rather than inventing a target.
+
+The swing threshold is derived too — each coin's own median bar-to-bar move times three,
+which returns **4.85% on SOL's daily where a human had hand-picked 5.0%**. That is a
+calibration check, not a backtest.
+
+The rule it most needed was a negative one. An early version let an oversold RSI vote for
+a long, and scored a chart in an obvious downtrend as **+6 LONG** — reading the downtrend
+itself as a buy signal, which is how a trend follower becomes a knife catcher. RSI and the
+Stochastic now act only as brakes: they can argue against entering where the trend already
+points, never for the other side. Oversold doesn't make a long; it makes a short worth
+waiting on, and the page says so in as many words.
+
 ### US Stocks — the quarterly trend, not one quarter
 Twelve quarters of revenue, profit and margins from the income statements. The trend is
 the point: NVDA's revenue more than doubled year-on-year **while** margins expanded,

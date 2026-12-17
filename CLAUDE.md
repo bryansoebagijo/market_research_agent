@@ -93,6 +93,50 @@ plain-language momentum read — same approach as the owner's Telegram bot.
   passes `base_url=` explicitly, and returns None (Google directly) if the proxy's
   `/_proxy/health` doesn't answer. Unset in CI, so tests never touch the network.
 
+## The Setups page (`pages/5_Setups.py` + `agent/setups.py`)
+A 4H trade-setup reader, built to the owner's own top-down method: trend on the weekly and
+daily, structure and **order blocks** on the 4H, entry timing on 1H/15m, with RSI,
+Stochastic and MACD. Deterministic — no LLM anywhere on this page.
+
+- **Universe = top 5 by derivatives OPEN INTEREST, not by volume.** A volume ranking is
+  topped by stablecoins (live check: USDT $42.9B, BTC $29.7B, USDC $13.3B), and "long or
+  short USDT?" is not a question. OI is where leveraged directional money sits and
+  excludes stables structurally, without a hand-kept exclusion list.
+- **The plan is built from LEVELS, never from multiples.** Entry is an order block, the
+  stop is just beyond its far edge, the target is the **next structural level** (nearest
+  swing low below for a short). No ATR multiple, no fixed R:R. This is the main defence
+  against quietly fitting parameters — the levels are places the chart actually has. When
+  there is no level to aim at, the target is reported as ABSENT, never invented.
+- **Entry is the NEAR edge of the zone** (bottom for a short, top for a long) — the side
+  price reaches first. Measuring from the midpoint assumes a fill that may never happen
+  and flatters the risk: on live BTC it turned a 2.51 R:R into 7.91.
+- **The swing threshold is derived, not picked.** `median |bar-to-bar move| x 3`, clamped
+  to 1–8%. Validated against the hand-picked constants already in `structure.py`: it
+  returns 4.85% for SOL daily where a human chose 5.0%, and ~2.4% on 4H (≈20 swings a
+  month). That is a CALIBRATION check, not a backtest.
+- **RSI and the Stochastic never choose a side — they are brakes only.** The first version
+  let oversold vote for a long and scored a chart in a clear downtrend as **+6 LONG**: it
+  read the downtrend itself as a buy signal. They may now only argue against entering
+  where the trend already points, producing a `timing` of ready/caution/stretched. Do not
+  "simplify" this back into a symmetric score.
+- The **entry timeframe gets no vote on direction** either; 1H/15m exist to time an entry.
+- Weekly and daily are weighted double. Counter-trend is judged against **both** (a long
+  under a bearish weekly counts even if the daily has turned up).
+- MACD has a dead band (`MACD_FLAT_PCT = 0.1`% of price): live ARB's 1H histogram was
+  0.03% of price — noise — and was casting a directional vote.
+- **API cost**: the ranking is 1 call; a full read is 2 more (3 with 15m), because the one
+  `days=30` hourly fetch serves BOTH the 4H structure and the 1H entry read. Runs behind a
+  button and caches 30 min, since the free tier allows ~5 calls/minute.
+- **Data limits**: no real OHLC on the free tier, so bars are resampled from closes and
+  have no wicks — every level needs a *close* beyond it, which is stricter than a candle
+  chart. CoinGecko's volume is a ROLLING 24h total, so it must never be summed across
+  buckets. 15m reaches back only 24h (`days=1` → 5-min points), so it is timing only.
+- **Validated against a real hand-drawn chart**: on the owner's ARB/USDT 4H setup the code
+  independently found the same blue resistance line (0.1163 vs 0.1160 drawn) and the same
+  take-profit support (0.0947 vs 0.0946 drawn).
+- **NOT backtested.** The reward:risk shown is arithmetic off two levels, not an expected
+  return. Same posture as everything else here.
+
 ## Decisions and rules
 - **No RAG.** Markets are a real-time domain, so a fixed vector store would be stale on
   arrival. The backbone is live-data tools. (Revisit only if document-heavy sub-tasks like
