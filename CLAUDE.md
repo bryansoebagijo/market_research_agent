@@ -121,6 +121,8 @@ Stochastic and MACD. Deterministic — no LLM anywhere on this page.
   the best the chart does offer. It must never reach for a price nothing has traded at to
   make the ratio work — that is an R-multiple target wearing a disguise, and it is the
   exact thing this module exists to avoid.
+  Seen live on 2026-12-18: SOL read SHORT at 1.47R with nothing on the chart paying
+  2:1, and the page said skip instead of stretching the target.
 - The minimum is a **slider on the page**, because it is a rule about which setups are
   worth taking and so belongs to the trader. It rebuilds the plan from the ALREADY CACHED
   read, so it costs no API call and cannot move a price — by then the levels and the stop
@@ -197,6 +199,20 @@ Stochastic and MACD. Deterministic — no LLM anywhere on this page.
   level is a **Line series holding a constant** (the wrapper does not expose
   createPriceLine). Passing two charts makes the component sync their time scales, which
   is how the volume panel follows the price panel.
+- **Drag-to-pan and wheel-zoom work, but only drag needs a real mouse to check.** Wheel
+  zoom is verifiable from browser automation (confirmed on both a one-panel and a
+  two-panel chart). Drag-to-pan is NOT: the automation tool's drag, and three hand-built
+  pointer/mouse sequences dispatched inside the component's iframe, all moved the
+  crosshair and left the candles still. The owner confirmed by hand on 2026-12-18 that
+  dragging does pan. So a future session should NOT read "automation can't pan it" as a
+  bug and go hunting - ask the owner to drag it instead. One theory was tested and
+  DISPROVED on the way: the component syncing panel ranges to each other is not the
+  cause, because a single-panel chart refuses the same synthetic drag.
+- **A quirk in the component, harmless but worth knowing**: its frontend does
+  `Array(n).fill(useRef(null))`, so every panel shares ONE ref and all the charts are
+  created inside the LAST container div. The stacked layout is a side effect of that, not
+  a layout we asked for. It renders correctly; don't be surprised by it when touching
+  panel sizing.
 - **Only the plan's own block and target level are drawn.** Every other zone and level is
   context and belongs in the panel below; drawing them all merged into one unreadable
   slab.
